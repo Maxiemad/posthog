@@ -22,7 +22,6 @@ import { replicationRoleInProject } from 'products/feature_flags/frontend/replic
 
 import { organizationLogic } from '../organizationLogic'
 import { featureFlagDeleteInProjectsLogic } from './featureFlagDeleteInProjectsLogic'
-import { FeatureFlagDeleteInProjectsResultModal } from './FeatureFlagDeleteInProjectsResultModal'
 import {
     dependencyActionLabel,
     dependencyDisabledReason,
@@ -421,7 +420,6 @@ export default function FeatureFlagProjects(): JSX.Element {
                 })}
                 emptyState="This feature flag is not being used in any other project."
             />
-            <FeatureFlagDeleteInProjectsResultModal id={props.id} />
         </div>
     )
 }

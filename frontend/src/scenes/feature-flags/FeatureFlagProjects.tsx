@@ -17,6 +17,9 @@ import { cohortsModel } from '~/models/cohortsModel'
 import { type Noun, groupsModel } from '~/models/groupsModel'
 import { OrganizationFeatureFlag, OrganizationType } from '~/types'
 
+import { FeatureFlagReplicationSection } from 'products/feature_flags/frontend/replication/FeatureFlagReplicationSection'
+import { replicationRoleInProject } from 'products/feature_flags/frontend/replication/replicationRole'
+
 import { organizationLogic } from '../organizationLogic'
 import { featureFlagDeleteInProjectsLogic } from './featureFlagDeleteInProjectsLogic'
 import { FeatureFlagDeleteInProjectsResultModal } from './FeatureFlagDeleteInProjectsResultModal'
@@ -41,13 +44,26 @@ const getColumns = ({
     currentOrganization,
     projectFlagsToggling,
     onToggleFlagActive,
+    replicationRole,
 }: {
     aggregationLabel: (groupTypeIndex: number | null | undefined, deferToUserWording?: boolean) => Noun
     currentTeamId: number | null
     currentOrganization: OrganizationType | null
     projectFlagsToggling: Record<string, boolean>
     onToggleFlagActive: (record: OrganizationFeatureFlag, active: boolean) => void
+    replicationRole?: (teamId: number | null) => string | null
 }): LemonTableColumns<OrganizationFeatureFlag> => {
+    const replicationColumns: LemonTableColumns<OrganizationFeatureFlag> = replicationRole
+        ? [
+              {
+                  title: 'Replication',
+                  render: (_, record) => {
+                      const role = replicationRole(record.team_id)
+                      return role ? <LemonTag>{role}</LemonTag> : null
+                  },
+              },
+          ]
+        : []
     return [
         {
             title: 'Project',
@@ -106,6 +122,7 @@ const getColumns = ({
                 )
             },
         },
+        ...replicationColumns,
     ]
 }
 
@@ -322,6 +339,7 @@ export default function FeatureFlagProjects(): JSX.Element {
     const { deleteInProjectsResultLoading } = useValues(featureFlagDeleteInProjectsLogic({ id: props.id }))
     const { confirmDeleteInProjects } = useActions(featureFlagDeleteInProjectsLogic({ id: props.id }))
     const deleteInProjectsEnabled = useFeatureFlag('FEATURE_FLAG_DELETE_IN_PROJECTS')
+    const replicationEnabled = useFeatureFlag('FEATURE_FLAG_REPLICATION')
     const { loadProjectsWithCurrentFlag, loadScheduledChanges, toggleProjectFlagActive } = useActions(featureFlagLogic)
     const { currentTeamId } = useValues(teamLogic)
     const { currentOrganization } = useValues(organizationLogic)
@@ -350,6 +368,7 @@ export default function FeatureFlagProjects(): JSX.Element {
     return (
         <div>
             <InfoBanner />
+            {replicationEnabled && <FeatureFlagReplicationSection id={props.id} />}
             <FeatureFlagCopySection />
             <LemonTable
                 loading={false}
@@ -396,6 +415,9 @@ export default function FeatureFlagProjects(): JSX.Element {
                     aggregationLabel,
                     projectFlagsToggling,
                     onToggleFlagActive,
+                    replicationRole: replicationEnabled
+                        ? (teamId) => replicationRoleInProject(featureFlag, teamId, currentTeamId)
+                        : undefined,
                 })}
                 emptyState="This feature flag is not being used in any other project."
             />

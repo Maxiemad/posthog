@@ -29,6 +29,10 @@ from products.feature_flags.backend.replication.access import can_edit_flag, rep
 from products.feature_flags.backend.replication.blockers import CONFIG_VERSION_BLOCKER
 from products.feature_flags.backend.replication.conditions import new_condition_id
 from products.feature_flags.backend.replication.replica_data import replicated_flag_data
+from products.feature_flags.backend.replication.replicas import (
+    lock_replication_of_replica as _lock_replication_of_replica,
+    reattach_replica,
+)
 
 
 def _to_contract(link: FeatureFlagReplicationLink) -> ReplicationLink:
@@ -71,7 +75,7 @@ def replication_targets(flag_id: int) -> list[ReplicationTarget]:
     rows = (
         FeatureFlagReplica.objects.unscoped()
         .filter(source_flag_id=flag_id)
-        .select_related("target_team")
+        .select_related("target_team", "detached_by")
         .order_by("id")
     )
     return [
@@ -82,6 +86,8 @@ def replication_targets(flag_id: int) -> list[ReplicationTarget]:
             replica_flag_id=row.replica_flag_id,
             last_synced_at=row.last_synced_at,
             last_error=row.last_error,
+            detached_by=(row.detached_by.first_name or row.detached_by.email) if row.detached_by else None,
+            detached_at=row.detached_at,
             replicated_parts=list(row.replicated_parts),
         )
         for row in rows
@@ -132,7 +138,18 @@ def replication_preview(flag_id: int, *, team_id: int, target: Team, user: User)
         .exists()
     ):
         raise NotFound("That project doesn't receive flags from this project.")
-    existing = FeatureFlag.objects.filter(team=target, key=flag.key).first()
+    row = (
+        FeatureFlagReplica.objects.unscoped()
+        .select_related("replica_flag")
+        .filter(source_flag_id=flag.pk, target_team_id=target.pk)
+        .first()
+    )
+    # A replica keeps its row after a rename in its project, so the row finds it where the key doesn't.
+    existing = (
+        row.replica_flag
+        if row is not None and row.replica_flag is not None
+        else FeatureFlag.objects.filter(team=target, key=flag.key).first()
+    )
     # The preview shows the flag in the target, so it needs the access that taking it over needs.
     if existing is not None and not can_edit_flag(existing, team=target, user=user):
         raise PermissionDenied(f"You can't edit this flag in {target.name}.")
@@ -158,3 +175,25 @@ def replication_preview(flag_id: int, *, team_id: int, target: Team, user: User)
         replicated=ReplicationPreviewFlag(name=data["name"], filters=data["filters"]),
         blockers=replica_blockers(existing) if existing is not None else [],
     )
+
+
+def replicate_again(flag_id: int, target: Team, *, user: User) -> list[ReplicationTarget]:
+    """Attach a detached replica again. The next sync overwrites it with the source."""
+    row = (
+        FeatureFlagReplica.objects.unscoped()
+        .select_related("replica_flag")
+        .filter(source_flag_id=flag_id, target_team_id=target.pk, status=FeatureFlagReplica.Status.DETACHED)
+        .first()
+    )
+    if row is None:
+        raise NotFound("This flag isn't detached in that project.")
+    if row.replica_flag is not None and not can_edit_flag(row.replica_flag, team=target, user=user):
+        raise PermissionDenied(f"You can't edit this flag in {target.name}.")
+    row_id = reattach_replica(flag_id, target.pk, user=user)
+    if row_id is not None:
+        enqueue_sync(flag_id, replica_ids=[row_id])
+    return replication_targets(flag_id)
+
+
+def lock_replication_of_replica(replica_flag_id: int) -> None:
+    _lock_replication_of_replica(replica_flag_id)

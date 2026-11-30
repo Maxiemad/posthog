@@ -671,6 +671,10 @@ class ProposedMetricSerializer(serializers.Serializer):
 class MetricSuggestionSerializer(serializers.Serializer):
     id = serializers.UUIDField(help_text="ID of the suggestion.")
     proposal = ProposedMetricSerializer(help_text="The proposed metric and the places where people use it.")
+    edit_before_save = serializers.BooleanField(
+        help_text="True when the proposal holds a placeholder such as __masked_secret_1__ in place of a secret. "
+        "Replace the placeholder before you save the metric."
+    )
 
 
 # The list action returns this one object, so the schema must not wrap it in an array.

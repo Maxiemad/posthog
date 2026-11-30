@@ -36,6 +36,7 @@ from ..facade.contracts import ProposedMetric, UncoveredGroup
 from ..facade.enums import ShapeOutcome
 from ..models import Metric
 from .agent_sessions import stored_conversations
+from .literal_masking import PLACEHOLDER_PROMPT, LiteralMasker
 from .measure_fingerprint import MeasureExtractionError, MeasureFingerprint, extract_measures
 from .metric_fingerprint import CatalogIndex
 from .query_complexity import Complexity, measure_complexity
@@ -519,6 +520,10 @@ async def _ask_with_one_retry(
         return parse(await ask())
 
 
+def _system_prompt(prompt: str, masker: LiteralMasker | None) -> str:
+    return prompt if masker is None else f"{prompt}\n\n{PLACEHOLDER_PROMPT}"
+
+
 def _merge_sets(text: str) -> list[Any]:
     start, end = text.find("{"), text.rfind("}")
     try:
@@ -536,21 +541,24 @@ async def confirm_merges(
     *,
     heartbeat: Callable[[], None],
     may_continue: Callable[[], Awaitable[bool]] | None = None,
+    masker: LiteralMasker | None = None,
 ) -> dict[str, str]:
     """Each group that computes the same number as a higher-ranked candidate, mapped to that candidate.
 
     The model sees the candidates side by side. A failed call or reply merges nothing, because two
     proposals for one measure cost less than one proposal that loses a measure. An unreadable reply gets one
-    more call, with ``heartbeat`` and ``may_continue`` before it, as in :func:`draft_proposal`.
+    more call, with ``heartbeat`` and ``may_continue`` before it, as in :func:`draft_proposal`. ``masker`` is
+    set when the candidates hold placeholders, as in :func:`draft_proposal`.
     """
     measures = "\n".join(
         f'<measure id="{index}">\nMeasure: {_MEASURE_TAG.sub("", group.measure)}\n'
         f"Example query:\n{_MEASURE_TAG.sub('', group.sample_sql[:_MAX_PROMPT_SQL_CHARS])}\n</measure>"
         for index, group in enumerate(candidates, start=1)
     )
+    system = _system_prompt(_MERGE_SYSTEM_PROMPT, masker)
     try:
         sets = await _ask_with_one_retry(
-            lambda: _ask_model(client, system=_MERGE_SYSTEM_PROMPT, prompt=measures),
+            lambda: _ask_model(client, system=system, prompt=measures),
             _merge_sets,
             heartbeat=heartbeat,
             may_continue=may_continue,
@@ -581,6 +589,7 @@ async def draft_proposal(
     *,
     heartbeat: Callable[[], None],
     may_continue: Callable[[], Awaitable[bool]] | None = None,
+    masker: LiteralMasker | None = None,
 ) -> ProposalDraft | None:
     """A draft metric for the group, or None when the drafter calls it noise.
 
@@ -588,15 +597,19 @@ async def draft_proposal(
     unreadable reply, the drafter gets one more call, and ``heartbeat`` runs before it, because two slow calls in a
     row can outlast the activity's heartbeat timeout. ``may_continue`` runs before that call too. When it says no,
     DraftStopped raises and the second call does not start.
+
+    ``masker`` is set when the group's text holds placeholders in place of secrets. The model then gets the rules
+    for placeholders, and a reply with a placeholder that the masker did not issue is unreadable.
     """
     prompt = (
         f"Measure: {group.measure}\n"
         f"Evidence: {group.distinct_people} people built it {group.built} times, and it ran {group.views} times.\n"
         f"Example query:\n{group.sample_sql[:_MAX_PROMPT_SQL_CHARS]}"
     )
+    system = _system_prompt(_DRAFT_SYSTEM_PROMPT, masker)
     return await _ask_with_one_retry(
-        lambda: _ask_model(client, system=_DRAFT_SYSTEM_PROMPT, prompt=prompt),
-        parse_draft_reply,
+        lambda: _ask_model(client, system=system, prompt=prompt),
+        parse_draft_reply if masker is None else lambda text: _draft_with_known_placeholders(text, masker),
         heartbeat=heartbeat,
         may_continue=may_continue,
     )
@@ -656,6 +669,16 @@ def parse_draft_reply(text: str) -> ProposalDraft | None:
         definition=reply.definition if _parses(reply.definition) else "",
         merge_key=reply.merge_key.lower(),
     )
+
+
+def _draft_with_known_placeholders(text: str, masker: LiteralMasker) -> ProposalDraft | None:
+    draft = parse_draft_reply(text)
+    # A placeholder that the run did not issue stands for no secret of the query, so the draft is wrong.
+    if draft is not None and any(
+        masker.unknown_placeholders(field) for field in (draft.name, draft.description, draft.definition)
+    ):
+        raise DraftReplyUnreadable("The draft holds a placeholder that the prompt did not hold.")
+    return draft
 
 
 def fetch_human_shape_pages(
@@ -844,11 +867,13 @@ async def draft_and_merge(
     stored: Mapping[str, ProposalDraft | None],
     heartbeat: Callable[[], None],
     may_continue: Callable[[], Awaitable[bool]] | None = None,
+    masker: LiteralMasker | None = None,
 ) -> DraftRound:
     """Draft each candidate that has no stored draft, then check the merges across every candidate.
 
     ``may_continue`` runs before each draft call and each merge check. After its first False, the round starts no
-    more model calls. A call that is already in flight finishes.
+    more model calls. A call that is already in flight finishes. ``masker`` is the masker that masked the candidates,
+    when they hold placeholders.
     """
     semaphore = asyncio.Semaphore(_DRAFT_CONCURRENCY)
     drafts: dict[str, ProposalDraft | None] = {
@@ -873,7 +898,7 @@ async def draft_and_merge(
                 return
             try:
                 drafts[group.fingerprint_digest] = await draft_proposal(
-                    client, group, heartbeat=heartbeat, may_continue=may_call
+                    client, group, heartbeat=heartbeat, may_continue=may_call, masker=masker
                 )
             except DraftStopped:
                 pass
@@ -893,7 +918,9 @@ async def draft_and_merge(
         async with semaphore:
             if not await may_call():
                 return
-            merges.update(await confirm_merges(client, members, heartbeat=heartbeat, may_continue=may_call))
+            merges.update(
+                await confirm_merges(client, members, heartbeat=heartbeat, may_continue=may_call, masker=masker)
+            )
         heartbeat()
 
     await asyncio.gather(*(confirm(members) for members in merge_candidates(candidates, drafts)))

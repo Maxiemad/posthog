@@ -33,6 +33,8 @@ from products.data_catalog.backend.logic.metric_suggestions import (
     DraftsUnavailable,
     RunHolder,
     SuggestionRun,
+    delete_expired_suggestions,
+    dismiss_suggestion,
     store_suggestions,
     suggest_metrics_for_team,
     suggested_metrics,
@@ -48,13 +50,44 @@ _WEEKLY_RUN = RunHolder(step="weekly-run", attempt=1)
 REVENUE = "SELECT sum(properties.amount) FROM events WHERE event = 'purchase' AND properties.paid = true"
 ERRORS = "SELECT count() FROM events WHERE event = '$exception' AND properties.level = 'fatal'"
 DURATION = "SELECT avg(properties.duration) FROM events WHERE event = 'session_ended' AND properties.plan = 'pro'"
+CHECKOUT = (
+    "SELECT count() FROM events WHERE event = 'checkout' AND person.properties.email = 'ann@example.com' "
+    "AND properties.$ip = '192.0.2.1'"
+)
+WEBHOOK = "SELECT count() FROM events WHERE event = 'webhook_sent' AND properties.api_key = 'key-7f3e'"
+REFUND = (
+    "SELECT sum(properties.amount) FROM events WHERE event = 'refund' AND person.properties.email = 'ann@example.com'"
+)
 END = datetime(2026, 10, 20, tzinfo=UTC)
 WINDOW = UsageWindow(start=END - timedelta(days=28), end=END)
+READER = UsageReader(visible_metric_ids=frozenset(), denied_tables=frozenset())
 
 _DRAFTS: dict[str, dict[str, Any]] = {
     "purchase": {"keep": True, "name": "paidRevenue", "definition": REVENUE, "merge_key": "paid revenue"},
     "$exception": {"keep": False},
     "session_ended": {"keep": True, "name": "proSessionLength", "definition": DURATION, "merge_key": "pro length"},
+    "checkout": {
+        "keep": True,
+        "name": "customerCheckouts",
+        "description": "Checkouts by ann@example.com",
+        "definition": CHECKOUT,
+        "merge_key": "checkouts",
+    },
+    "webhook_sent": {
+        "keep": True,
+        "name": "webhooksSent",
+        "definition": "SELECT count() FROM events WHERE event = 'webhook_sent' "
+        "AND properties.api_key = '__masked_secret_1__'",
+        "merge_key": "webhooks",
+    },
+    # The model makes up a placeholder that no prompt held.
+    "refund": {
+        "keep": True,
+        "name": "customerRefunds",
+        "definition": "SELECT sum(properties.amount) FROM events WHERE event = 'refund' "
+        "AND properties.api_key = '__masked_secret_7__'",
+        "merge_key": "refunds",
+    },
 }
 
 
@@ -306,17 +339,99 @@ class TestSuggestMetricsForTeam(BaseTest):
 
         assert (first.skipped, manual.skipped) == (False, True)
 
+    def test_a_dismissed_measure_keeps_no_text_and_a_later_run_neither_drafts_it_nor_writes_to_it(self) -> None:
+        shapes = [self._shape(1, REVENUE), self._shape(3, DURATION)]
+        self._run(_Drafter(), shapes)
+        [revenue] = [item for item in suggested_metrics(self.team.id) if item.proposal.name == "paidRevenue"]
+        texts = ("name", "description", "definition", "merge_key", "proposal", "sample_sql")
+
+        dismissed = dismiss_suggestion(self.team.id, revenue.id, READER)
+        cleared = MetricSuggestion.objects.for_team(self.team.id).values(*texts).get(dismissed=True)
+        later = _Drafter()
+        # A new draft model redrafts every measure that is not dismissed.
+        with patch.object(metric_suggestions, "DRAFT_MODEL", "an-invented-newer-model"):
+            self._run(later, shapes)
+
+        assert dismissed
+        assert cleared == dict.fromkeys(texts, "") | {"proposal": None}
+        assert [prompt for prompt in later.prompts if "purchase" in prompt] == []
+        assert MetricSuggestion.objects.for_team(self.team.id).values(*texts).get(dismissed=True) == cleared
+        assert [item.proposal.name for item in suggested_metrics(self.team.id)] == ["proSessionLength"]
+
+    def test_the_model_and_the_store_get_no_secret_and_every_other_value_as_it_is(self) -> None:
+        drafter = _Drafter()
+
+        self._run(drafter, [self._shape(1, CHECKOUT), self._shape(2, WEBHOOK)])
+
+        rows = list(
+            MetricSuggestion.objects.for_team(self.team.id).values(
+                "name", "description", "definition", "merge_key", "proposal", "sample_sql"
+            )
+        )
+        [checkouts] = [row for row in rows if row["name"] == "customerCheckouts"]
+        [checkout_prompt] = [prompt for prompt in drafter.prompts if "checkout" in prompt]
+        assert [prompt for prompt in drafter.prompts if "key-7f3e" in prompt] == []
+        assert "key-7f3e" not in json.dumps(rows)
+        assert [
+            value
+            for value in ("ann@example.com", "192.0.2.1")
+            for text in (checkout_prompt, checkouts["sample_sql"], checkouts["definition"])
+            if value not in text
+        ] == []
+        assert len(drafter.prompts) == 2
+
+    def test_a_draft_with_a_placeholder_that_no_prompt_held_counts_as_a_failed_draft(self) -> None:
+        drafter = _Drafter()
+
+        result = self._run(drafter, [self._shape(1, REFUND), self._shape(3, DURATION)])
+
+        assert (result.draft_failures, len([prompt for prompt in drafter.prompts if "refund" in prompt])) == (1, 2)
+        assert list(MetricSuggestion.objects.for_team(self.team.id).values_list("name", flat=True)) == [
+            "proSessionLength"
+        ]
+
+    def test_the_cleanup_deletes_each_row_no_run_renewed_except_a_dismissed_one_also_for_a_team_without_runs(
+        self,
+    ) -> None:
+        self._run(_Drafter(), [self._shape(1, REVENUE), self._shape(2, ERRORS), self._shape(3, DURATION)])
+        [revenue] = [item for item in suggested_metrics(self.team.id) if item.proposal.name == "paidRevenue"]
+        dismiss_suggestion(self.team.id, revenue.id, READER)
+        before_the_lifetime = END - timedelta(days=40)
+        MetricSuggestion.objects.for_team(self.team.id).update(renewed_at=before_the_lifetime)
+        other_team = Team.objects.create(organization=Organization.objects.create(name="Other org"), name="Other")
+        MetricSuggestion.objects.for_team(other_team.id).create(
+            team_id=other_team.id,
+            fingerprint_digest="digest-other",
+            draft_model=DRAFT_MODEL,
+            renewed_at=before_the_lifetime,
+        )
+
+        self._run(_Drafter(), [self._shape(3, DURATION)])
+        deleted = delete_expired_suggestions(END - timedelta(days=30))
+
+        assert deleted == 2
+        assert sorted(
+            MetricSuggestion.objects.unscoped().values_list("team_id", "fingerprint_digest", "dismissed")
+        ) == sorted(
+            [
+                (self.team.id, revenue.proposal.fingerprint_digests[0], True),
+                (self.team.id, extract_measures(DURATION)[0].digest, False),
+            ]
+        )
+
 
 _SUGGESTIONS = "products.data_catalog.backend.logic.metric_suggestions"
 _UI_FLAG = f"{_SUGGESTIONS}.posthoganalytics.feature_enabled"
 _COMPUTE_FLAGS = "products.data_catalog.backend.logic.proposed_metrics_gate.posthoganalytics.evaluate_flags"
 
 
-def _proposal(name: str, charts: list[ChartSource] | None = None) -> ProposedMetric:
+def _proposal(
+    name: str, charts: list[ChartSource] | None = None, definition: str = "select count() from events"
+) -> ProposedMetric:
     return ProposedMetric(
         name=name,
         description="d",
-        definition="select count() from events",
+        definition=definition,
         measures=1,
         people=2,
         built=1,
@@ -427,6 +542,23 @@ class TestMetricSuggestionAPI(APIBaseTest):
             item["proposal"]["name"]: [chart["insight_short_id"] for chart in item["proposal"]["charts"]]
             for item in response.json()["results"]
         } == expected
+
+    def test_the_list_returns_the_stored_text_and_marks_a_proposal_that_holds_a_secret(self) -> None:
+        self._store(
+            _proposal("customerCheckouts", definition="select count() from events where distinct_id = 'user-one'"),
+            _proposal("webhooksSent", definition="select count() from events where api_key = '__masked_secret_1__'"),
+        )
+
+        with patch(_UI_FLAG, return_value=True):
+            response = self.client.get(self.url)
+
+        assert {
+            item["proposal"]["name"]: (item["proposal"]["definition"], item["edit_before_save"])
+            for item in response.json()["results"]
+        } == {
+            "customerCheckouts": ("select count() from events where distinct_id = 'user-one'", False),
+            "webhooksSent": ("select count() from events where api_key = '__masked_secret_1__'", True),
+        }
 
     @parameterized.expand(
         [

@@ -29,16 +29,16 @@ const SUGGESTIONS: MetricSuggestionListApi = {
     enabled: true,
     results: [
         {
-            name: 'purchase_revenue',
+            name: 'purchaseRevenue',
             variants: [
-                { id: 'revenue-gross', proposal: proposal('purchase_revenue', 'SELECT sum(amount) FROM events') },
+                { id: 'revenue-gross', proposal: proposal('purchaseRevenue', 'SELECT sum(amount) FROM events') },
                 {
                     id: 'revenue-net',
-                    proposal: proposal('purchase_revenue', 'SELECT sum(amount) - sum(refund) FROM events'),
+                    proposal: proposal('purchaseRevenue', 'SELECT sum(amount) - sum(refund) FROM events'),
                 },
             ],
         },
-        { name: 'trial_starts', variants: [{ id: 'trials', proposal: proposal('trial_starts', 'SELECT count()') }] },
+        { name: 'trialStarts', variants: [{ id: 'trials', proposal: proposal('trialStarts', 'SELECT count()') }] },
     ],
 }
 
@@ -111,15 +111,15 @@ describe('metricSuggestionsLogic', () => {
             'a variant of an entry with two variants',
             'revenue-net',
             [
-                ['purchase_revenue', ['revenue-gross']],
-                ['trial_starts', ['trials']],
+                ['purchaseRevenue', ['revenue-gross']],
+                ['trialStarts', ['trials']],
             ],
             { variants: 2, variant_index: 1 },
         ],
         [
             'the only variant of an entry',
             'trials',
-            [['purchase_revenue', ['revenue-gross', 'revenue-net']]],
+            [['purchaseRevenue', ['revenue-gross', 'revenue-net']]],
             { variants: 1, variant_index: 0 },
         ],
     ])('dismisses %s and keeps the rest of the list', async (_, suggestionId, expected, properties) => {
@@ -149,7 +149,7 @@ describe('metricSuggestionsLogic', () => {
         metricSuggestionsLogic.actions.dismissSuggestion('revenue-gross')
         await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
 
-        expect(entryIds()).toEqual([['trial_starts', ['trials']]])
+        expect(entryIds()).toEqual([['trialStarts', ['trials']]])
         expect(capture).not.toHaveBeenCalledWith(DISMISSED_EVENT, expect.anything())
     })
 })

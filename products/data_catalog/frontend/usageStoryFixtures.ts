@@ -19,20 +19,20 @@ const MORE_TOPICS = [
 // A scan drafts a name for each measure that it proposes, so each of these has a draft and a proposal.
 const MORE_DRAFTED_MEASURES = [
     {
-        name: 'checkout_completions',
+        name: 'checkoutCompletions',
         description: 'Orders that reach the end of checkout.',
         event: 'checkout completed',
     },
-    { name: 'seat_additions', description: 'Seats that teams add to a subscription.', event: 'seat added' },
-    { name: 'file_uploads', description: 'Files that members upload.', event: 'file uploaded' },
-    { name: 'shared_links_created', description: 'Links that members create to share a file.', event: 'link shared' },
-    { name: 'support_tickets_opened', description: 'Tickets that customers open.', event: 'ticket opened' },
-    { name: 'export_runs', description: 'Data exports that members start.', event: 'export started' },
-    { name: 'password_resets', description: 'Requests to reset a password.', event: 'password reset requested' },
-    { name: 'dashboard_views', description: 'Views of a dashboard.', event: 'dashboard viewed' },
-    { name: 'api_keys_created', description: 'API keys that members create.', event: 'api key created' },
-    { name: 'onboarding_completions', description: 'Teams that finish onboarding.', event: 'onboarding completed' },
-    { name: 'refund_requests', description: 'Refunds that customers request.', event: 'refund requested' },
+    { name: 'seatAdditions', description: 'Seats that teams add to a subscription.', event: 'seat added' },
+    { name: 'fileUploads', description: 'Files that members upload.', event: 'file uploaded' },
+    { name: 'sharedLinksCreated', description: 'Links that members create to share a file.', event: 'link shared' },
+    { name: 'supportTicketsOpened', description: 'Tickets that customers open.', event: 'ticket opened' },
+    { name: 'exportRuns', description: 'Data exports that members start.', event: 'export started' },
+    { name: 'passwordResets', description: 'Requests to reset a password.', event: 'password reset requested' },
+    { name: 'dashboardViews', description: 'Views of a dashboard.', event: 'dashboard viewed' },
+    { name: 'apiKeysCreated', description: 'API keys that members create.', event: 'api key created' },
+    { name: 'onboardingCompletions', description: 'Teams that finish onboarding.', event: 'onboarding completed' },
+    { name: 'refundRequests', description: 'Refunds that customers request.', event: 'refund requested' },
 ].map((draft) => ({ ...draft, definition: `SELECT count() FROM events WHERE event = '${draft.event}'` }))
 
 export const USAGE_SNAPSHOT: UsageSnapshotApi = {
@@ -112,7 +112,7 @@ export const USAGE_SNAPSHOT: UsageSnapshotApi = {
                 priority: 0,
                 built: 64,
                 sample_sql: "SELECT sum(properties.amount) FROM events WHERE event = 'purchase'",
-                draft_name: 'purchase_revenue',
+                draft_name: 'purchaseRevenue',
                 draft_description: 'Total purchase amount.',
                 draft_definition: "SELECT sum(properties.amount) FROM events WHERE event = 'purchase'",
             },
@@ -149,7 +149,7 @@ export const USAGE_SNAPSHOT: UsageSnapshotApi = {
         ],
         proposed_metrics: [
             {
-                name: 'purchase_revenue',
+                name: 'purchaseRevenue',
                 description: 'Total purchase amount across all customers.',
                 definition: "SELECT sum(properties.amount) FROM events WHERE event = 'purchase'",
                 measures: 2,
@@ -179,7 +179,7 @@ export const USAGE_SNAPSHOT: UsageSnapshotApi = {
                 agents: { people: 6, sessions: 11, runs: 31 },
             },
             {
-                name: 'trial_starts',
+                name: 'trialStarts',
                 description: 'How many teams start a trial.',
                 definition: "SELECT count() FROM events WHERE event = 'trial started'",
                 measures: 1,

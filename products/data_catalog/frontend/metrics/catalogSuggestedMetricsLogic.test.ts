@@ -36,8 +36,8 @@ const entry = (name: string, description: string, people: number, variants: numb
 const SUGGESTIONS: MetricSuggestionListApi = {
     enabled: true,
     results: [
-        entry('purchase_revenue', 'Total purchase amount across all customers.', 9, 3),
-        entry('trial_starts', 'How many teams start a trial.', 3),
+        entry('purchaseRevenue', 'Total purchase amount across all customers.', 9, 3),
+        entry('trialStarts', 'How many teams start a trial.', 3),
     ],
 }
 
@@ -64,11 +64,11 @@ describe('catalogSuggestedMetricsLogic', () => {
         const logic = catalogSuggestedMetricsLogic()
         logic.mount()
         await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
-        expect(logic.values.visibleEntries.map((item) => item.name)).toEqual(['purchase_revenue', 'trial_starts'])
+        expect(logic.values.visibleEntries.map((item) => item.name)).toEqual(['purchaseRevenue', 'trialStarts'])
 
         metricsLogic.actions.setFilters({ search: 'revenue' })
 
-        expect(logic.values.visibleEntries.map((item) => item.name)).toEqual(['purchase_revenue'])
+        expect(logic.values.visibleEntries.map((item) => item.name)).toEqual(['purchaseRevenue'])
 
         metricsLogic.actions.setFilters({ status: 'proposed' })
 
@@ -99,7 +99,7 @@ describe('catalogSuggestedMetricsLogic', () => {
         await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
 
         expect(router.values.searchParams).toEqual({ tab: 'metrics' })
-        expect(logic.values.visibleEntries.map((item) => item.name)).toEqual(['purchase_revenue', 'trial_starts'])
+        expect(logic.values.visibleEntries.map((item) => item.name)).toEqual(['purchaseRevenue', 'trialStarts'])
     })
 
     it.each([
@@ -125,33 +125,33 @@ describe('catalogSuggestedMetricsLogic', () => {
         const rows = (): [string, number, number][] =>
             logic.values.suggestedPage.rows.map((row) => [row.suggestionId, row.variantIndex, row.variants])
         expect(rows()).toEqual([
-            ['purchase_revenue-0', 0, 3],
-            ['trial_starts-0', 0, 1],
+            ['purchaseRevenue-0', 0, 3],
+            ['trialStarts-0', 0, 1],
         ])
 
-        logic.actions.toggleVariants('purchase_revenue')
+        logic.actions.toggleVariants('purchaseRevenue')
         logic.actions.setSorting([{ id: 'usage', desc: false }])
 
         expect(rows()).toEqual([
-            ['trial_starts-0', 0, 1],
-            ['purchase_revenue-0', 0, 3],
-            ['purchase_revenue-1', 1, 3],
-            ['purchase_revenue-2', 2, 3],
+            ['trialStarts-0', 0, 1],
+            ['purchaseRevenue-0', 0, 3],
+            ['purchaseRevenue-1', 1, 3],
+            ['purchaseRevenue-2', 2, 3],
         ])
         expect(capture).toHaveBeenCalledWith(VARIANTS_OPENED_EVENT, { variants: 3 })
 
-        logic.actions.toggleVariants('purchase_revenue')
+        logic.actions.toggleVariants('purchaseRevenue')
 
         expect(rows()).toEqual([
-            ['trial_starts-0', 0, 1],
-            ['purchase_revenue-0', 0, 3],
+            ['trialStarts-0', 0, 1],
+            ['purchaseRevenue-0', 0, 3],
         ])
     })
 
     it('pages whole entries, so that open variants neither change the page count nor split across pages', async () => {
         const entries = [
-            entry('purchase_revenue', 'Total purchase amount.', 9, 3),
-            ...['trial_starts', 'signups', 'churned_teams', 'active_users', 'invites_sent'].map((name, index) =>
+            entry('purchaseRevenue', 'Total purchase amount.', 9, 3),
+            ...['trialStarts', 'signups', 'churnedTeams', 'activeUsers', 'invitesSent'].map((name, index) =>
                 entry(name, `How many ${name}.`, 8 - index)
             ),
         ]
@@ -161,21 +161,21 @@ describe('catalogSuggestedMetricsLogic', () => {
         logic.mount()
         await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
 
-        logic.actions.toggleVariants('purchase_revenue')
+        logic.actions.toggleVariants('purchaseRevenue')
 
         expect(logic.values.suggestedPage).toMatchObject({ total: 6, currentPage: 1, pageCount: 2 })
         expect(logic.values.suggestedPage.rows.map((row) => row.suggestionId)).toEqual([
-            'purchase_revenue-0',
-            'purchase_revenue-1',
-            'purchase_revenue-2',
-            'trial_starts-0',
+            'purchaseRevenue-0',
+            'purchaseRevenue-1',
+            'purchaseRevenue-2',
+            'trialStarts-0',
             'signups-0',
-            'churned_teams-0',
-            'active_users-0',
+            'churnedTeams-0',
+            'activeUsers-0',
         ])
 
         logic.actions.setPage(2)
 
-        expect(logic.values.suggestedPage.rows.map((row) => row.suggestionId)).toEqual(['invites_sent-0'])
+        expect(logic.values.suggestedPage.rows.map((row) => row.suggestionId)).toEqual(['invitesSent-0'])
     })
 })

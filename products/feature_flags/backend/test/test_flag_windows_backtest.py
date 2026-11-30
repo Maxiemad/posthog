@@ -15,11 +15,9 @@ from posthog.test.persons import create_person
 from products.feature_flags.backend.exposure_change import FlagExposureConfig, classify_exposure_change
 from products.feature_flags.backend.flag_windows.backtest import (
     DEFAULT_PARAMETERS,
-    ActorHours,
     BacktestData,
     BacktestWindow,
     Label,
-    WindowData,
     dump_data,
     fetch_data,
     find_candidates,
@@ -36,6 +34,7 @@ from products.feature_flags.backend.flag_windows.history import FlagHistory, Fla
 from products.feature_flags.backend.flag_windows.opening import watched_edit
 from products.feature_flags.backend.flag_windows.query import WatchedCondition
 from products.feature_flags.backend.flag_windows.window import CloseReason
+from products.feature_flags.backend.flag_windows.window_data import ActorHours, WindowData
 from products.feature_flags.backend.models.feature_flag import FeatureFlag
 from products.feature_flags.backend.rollback_reason import RollbackReason
 from products.feature_flags.backend.test.flag_window_fixtures import exposure_counts, split

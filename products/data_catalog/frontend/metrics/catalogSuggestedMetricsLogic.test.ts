@@ -11,10 +11,17 @@ import { metricSuggestionsLogic } from '../metricSuggestionsLogic'
 import { catalogMetricsLogic } from './catalogMetricsLogic'
 import { catalogSuggestedMetricsLogic } from './catalogSuggestedMetricsLogic'
 
-const entry = (name: string, description: string, people: number, variants: number = 1): MetricSuggestionEntryApi => ({
+const entry = (
+    name: string,
+    description: string,
+    people: number,
+    variants: number = 1,
+    maskedVariant?: number
+): MetricSuggestionEntryApi => ({
     name,
     variants: Array.from({ length: variants }, (_, index) => ({
         id: `${name}-${index}`,
+        edit_before_save: index === maskedVariant,
         proposal: {
             name,
             description: index === 0 ? description : `Another way to count ${name}.`,
@@ -36,7 +43,7 @@ const entry = (name: string, description: string, people: number, variants: numb
 const SUGGESTIONS: MetricSuggestionListApi = {
     enabled: true,
     results: [
-        entry('purchaseRevenue', 'Total purchase amount across all customers.', 9, 3),
+        entry('purchaseRevenue', 'Total purchase amount across all customers.', 9, 3, 1),
         entry('trialStarts', 'How many teams start a trial.', 3),
     ],
 }
@@ -117,34 +124,39 @@ describe('catalogSuggestedMetricsLogic', () => {
         expect(logic.values.listState).toBe(expected)
     })
 
-    it('keeps the variants of an entry under its first row when it opens and when the table sorts', async () => {
+    it('keeps the variants of an entry under its first row, with their edit marks, when it opens and when the table sorts', async () => {
         const capture = jest.spyOn(posthog, 'capture').mockImplementation()
         const logic = catalogSuggestedMetricsLogic()
         logic.mount()
         await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
-        const rows = (): [string, number, number][] =>
-            logic.values.suggestedPage.rows.map((row) => [row.suggestionId, row.variantIndex, row.variants])
+        const rows = (): [string, number, number, boolean][] =>
+            logic.values.suggestedPage.rows.map((row) => [
+                row.suggestionId,
+                row.variantIndex,
+                row.variants,
+                row.editBeforeSave,
+            ])
         expect(rows()).toEqual([
-            ['purchaseRevenue-0', 0, 3],
-            ['trialStarts-0', 0, 1],
+            ['purchaseRevenue-0', 0, 3, false],
+            ['trialStarts-0', 0, 1, false],
         ])
 
         logic.actions.toggleVariants('purchaseRevenue')
         logic.actions.setSorting([{ id: 'usage', desc: false }])
 
         expect(rows()).toEqual([
-            ['trialStarts-0', 0, 1],
-            ['purchaseRevenue-0', 0, 3],
-            ['purchaseRevenue-1', 1, 3],
-            ['purchaseRevenue-2', 2, 3],
+            ['trialStarts-0', 0, 1, false],
+            ['purchaseRevenue-0', 0, 3, false],
+            ['purchaseRevenue-1', 1, 3, true],
+            ['purchaseRevenue-2', 2, 3, false],
         ])
         expect(capture).toHaveBeenCalledWith(VARIANTS_OPENED_EVENT, { variants: 3 })
 
         logic.actions.toggleVariants('purchaseRevenue')
 
         expect(rows()).toEqual([
-            ['trialStarts-0', 0, 1],
-            ['purchaseRevenue-0', 0, 3],
+            ['trialStarts-0', 0, 1, false],
+            ['purchaseRevenue-0', 0, 3, false],
         ])
     })
 

@@ -2,7 +2,17 @@ import { useActions, useValues } from 'kea'
 import { useCallback, useMemo, useState } from 'react'
 
 import { IconChevronRight, IconX } from '@posthog/icons'
-import { Button, DataTable, type DataTableProps, Text, cn } from '@posthog/quill'
+import {
+    Badge,
+    Button,
+    DataTable,
+    type DataTableProps,
+    Text,
+    Tooltip,
+    TooltipContent,
+    TooltipTrigger,
+    cn,
+} from '@posthog/quill'
 
 import { Language } from 'lib/components/CodeSnippet'
 import { QuillTablePagination } from 'lib/components/QuillTablePagination/QuillTablePagination'
@@ -37,6 +47,20 @@ function VariantsToggle({ row }: { row: SuggestedMetricRow }): JSX.Element {
     )
 }
 
+function EditBeforeSaveTag(): JSX.Element {
+    return (
+        <Tooltip>
+            <TooltipTrigger render={<span className="inline-flex shrink-0" />}>
+                <Badge variant="warning">Edit before saving</Badge>
+            </TooltipTrigger>
+            <TooltipContent>
+                PostHog hid a secret value in this suggestion. Replace each placeholder, such as __masked_secret_1__,
+                with the real value before you save the metric.
+            </TooltipContent>
+        </Tooltip>
+    )
+}
+
 function ProposedMetricName({ row, expanded }: { row: SuggestedMetricRow; expanded: boolean }): JSX.Element {
     return (
         // Zero width keeps the name, the description and the SQL out of the column's natural width. The column then
@@ -55,6 +79,7 @@ function ProposedMetricName({ row, expanded }: { row: SuggestedMetricRow; expand
                         {row.name}
                     </span>
                 </Button>
+                {row.editBeforeSave && <EditBeforeSaveTag />}
                 {row.variantIndex === 0 && row.variants > 1 && <VariantsToggle row={row} />}
             </div>
             {expanded ? (

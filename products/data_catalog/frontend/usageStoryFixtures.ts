@@ -232,13 +232,34 @@ const NET_PURCHASE_REVENUE: ProposedMetricApi = {
     agents: null,
 }
 
+// The run hid a secret in the query of this proposal, so the list marks it for an edit before save.
+const MASKED_PROPOSAL_INDEX = 2
+
+function suggestedProposal(proposal: ProposedMetricApi, index: number): ProposedMetricApi {
+    return index === MASKED_PROPOSAL_INDEX
+        ? { ...proposal, definition: `${proposal.definition} AND properties.partner_key = '__masked_secret_1__'` }
+        : proposal
+}
+
 export const METRIC_SUGGESTIONS: MetricSuggestionListApi = {
     enabled: true,
     results: SUGGESTED_PROPOSALS.map((proposal, index) => ({
         name: proposal.name,
         variants: [
-            { id: suggestionId(index), proposal },
-            ...(index === 0 ? [{ id: suggestionId(SUGGESTED_PROPOSALS.length), proposal: NET_PURCHASE_REVENUE }] : []),
+            {
+                id: suggestionId(index),
+                proposal: suggestedProposal(proposal, index),
+                edit_before_save: index === MASKED_PROPOSAL_INDEX,
+            },
+            ...(index === 0
+                ? [
+                      {
+                          id: suggestionId(SUGGESTED_PROPOSALS.length),
+                          proposal: NET_PURCHASE_REVENUE,
+                          edit_before_save: false,
+                      },
+                  ]
+                : []),
         ],
     })),
 }

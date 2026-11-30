@@ -31,14 +31,22 @@ const SUGGESTIONS: MetricSuggestionListApi = {
         {
             name: 'purchaseRevenue',
             variants: [
-                { id: 'revenue-gross', proposal: proposal('purchaseRevenue', 'SELECT sum(amount) FROM events') },
+                {
+                    id: 'revenue-gross',
+                    proposal: proposal('purchaseRevenue', 'SELECT sum(amount) FROM events'),
+                    edit_before_save: false,
+                },
                 {
                     id: 'revenue-net',
                     proposal: proposal('purchaseRevenue', 'SELECT sum(amount) - sum(refund) FROM events'),
+                    edit_before_save: false,
                 },
             ],
         },
-        { name: 'trialStarts', variants: [{ id: 'trials', proposal: proposal('trialStarts', 'SELECT count()') }] },
+        {
+            name: 'trialStarts',
+            variants: [{ id: 'trials', proposal: proposal('trialStarts', 'SELECT count()'), edit_before_save: false }],
+        },
     ],
 }
 

@@ -5,6 +5,7 @@ import posthog from 'posthog-js'
 import { createFuse } from 'lib/utils/fuseSearch'
 import { urls } from 'scenes/urls'
 
+import { CATALOG_LAYER_PAGE_SIZE, itemsOnPage, pageCountFor } from '../catalogPagination'
 import { SUGGESTED_METRICS_FILTER, TABLES_FILTER_PARAM } from '../catalogTableRows'
 import type { ChecksFilter } from '../catalogTableRows'
 import type { MetricSuggestionApi, MetricSuggestionEntryApi, MetricSuggestionListApi } from '../generated/api.schemas'
@@ -35,6 +36,15 @@ export interface SuggestedMetricRow extends ProposedRow {
  */
 export type SuggestedListState = 'loading' | 'failed' | 'off' | 'empty' | 'hidden' | 'shown'
 
+/** One page of the table. The page holds whole entries, so `total` and `pageCount` count entries, not rows. */
+export interface SuggestedMetricsPage {
+    rows: SuggestedMetricRow[]
+    total: number
+    currentPage: number
+    pageCount: number
+    pageSize: number
+}
+
 /** The sort of the table. The table sorts entries, so that each entry keeps its variants under it. */
 export interface SuggestedSort {
     id: string
@@ -57,6 +67,12 @@ function variantRow(entry: MetricSuggestionEntryApi, variant: MetricSuggestionAp
     }
 }
 
+function entryRows(entry: MetricSuggestionEntryApi, open: boolean): SuggestedMetricRow[] {
+    return (open ? entry.variants : entry.variants.slice(0, 1)).map((variant, index) =>
+        variantRow(entry, variant, index)
+    )
+}
+
 function sortedEntries(entries: MetricSuggestionEntryApi[], sorting: SuggestedSort[]): MetricSuggestionEntryApi[] {
     const [sort] = sorting
     const valueOf = sort ? SORT_VALUES[sort.id] : undefined
@@ -76,8 +92,9 @@ export interface catalogSuggestedMetricsLogicValues {
     filters: MetricsFilters // metricsLogic
     listState: SuggestedListState
     openEntries: Record<string, boolean>
+    page: number
     sorting: SuggestedSort[]
-    suggestedRows: SuggestedMetricRow[]
+    suggestedPage: SuggestedMetricsPage
     visibleEntries: MetricSuggestionEntryApi[]
 }
 
@@ -99,6 +116,9 @@ export interface catalogSuggestedMetricsLogicActions {
     reportSuggestionsShown: () => {
         value: true
     }
+    setPage: (page: number) => {
+        page: number
+    }
     setSorting: (sorting: SuggestedSort[]) => {
         sorting: SuggestedSort[]
     }
@@ -115,11 +135,12 @@ export interface catalogSuggestedMetricsLogicMeta {
             filters: MetricsFilters,
             filtersActive: boolean
         ) => MetricSuggestionEntryApi[]
-        suggestedRows: (
+        suggestedPage: (
             visibleEntries: MetricSuggestionEntryApi[],
             sorting: SuggestedSort[],
-            openEntries: Record<string, boolean>
-        ) => SuggestedMetricRow[]
+            openEntries: Record<string, boolean>,
+            page: number
+        ) => SuggestedMetricsPage
         listState: (
             suggestions: MetricSuggestionListApi | null,
             suggestionsLoadFailed: boolean,
@@ -160,6 +181,7 @@ export const catalogSuggestedMetricsLogic = kea<catalogSuggestedMetricsLogicType
         reportSuggestionsShown: true,
         toggleVariants: (entryName: string) => ({ entryName }),
         setSorting: (sorting: SuggestedSort[]) => ({ sorting }),
+        setPage: (page: number) => ({ page }),
     }),
     reducers({
         openEntries: [
@@ -172,6 +194,15 @@ export const catalogSuggestedMetricsLogic = kea<catalogSuggestedMetricsLogicType
             [] as SuggestedSort[],
             {
                 setSorting: (_, { sorting }) => sorting,
+            },
+        ],
+        page: [
+            1,
+            {
+                setPage: (_, { page }) => page,
+                setSorting: () => 1,
+                setFilters: () => 1,
+                setChecksFilter: () => 1,
             },
         ],
     }),
@@ -198,18 +229,30 @@ export const catalogSuggestedMetricsLogic = kea<catalogSuggestedMetricsLogicType
                     .map((result) => result.item)
             },
         ],
-        suggestedRows: [
-            (s) => [s.visibleEntries, s.sorting, s.openEntries],
+        suggestedPage: [
+            (s) => [s.visibleEntries, s.sorting, s.openEntries, s.page],
             (
                 visibleEntries: MetricSuggestionEntryApi[],
                 sorting: SuggestedSort[],
-                openEntries: Record<string, boolean>
-            ): SuggestedMetricRow[] =>
-                sortedEntries(visibleEntries, sorting).flatMap((entry) =>
-                    (openEntries[entry.name] ? entry.variants : entry.variants.slice(0, 1)).map((variant, index) =>
-                        variantRow(entry, variant, index)
-                    )
-                ),
+                openEntries: Record<string, boolean>,
+                page: number
+            ): SuggestedMetricsPage => {
+                const pageCount = pageCountFor(visibleEntries.length, CATALOG_LAYER_PAGE_SIZE)
+                // A dismiss can empty the last page, and the person then sees the page before it.
+                const currentPage = Math.min(page, pageCount)
+                const entries = itemsOnPage(
+                    sortedEntries(visibleEntries, sorting),
+                    currentPage,
+                    CATALOG_LAYER_PAGE_SIZE
+                )
+                return {
+                    rows: entries.flatMap((entry) => entryRows(entry, !!openEntries[entry.name])),
+                    total: visibleEntries.length,
+                    currentPage,
+                    pageCount,
+                    pageSize: CATALOG_LAYER_PAGE_SIZE,
+                }
+            },
         ],
         listState: [
             (s) => [s.suggestions, s.suggestionsLoadFailed, s.entries, s.visibleEntries],

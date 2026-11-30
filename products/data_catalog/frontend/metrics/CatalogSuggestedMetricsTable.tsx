@@ -5,10 +5,10 @@ import { IconChevronRight, IconX } from '@posthog/icons'
 import { Button, DataTable, type DataTableProps, Text, cn } from '@posthog/quill'
 
 import { Language } from 'lib/components/CodeSnippet'
+import { QuillTablePagination } from 'lib/components/QuillTablePagination/QuillTablePagination'
 import { LinkPrimitive } from 'lib/lemon-ui/Link'
 import { pluralize } from 'lib/utils/strings'
 
-import { CATALOG_LAYER_PAGE_SIZE } from '../catalogPagination'
 import { newMetricUrl } from '../common'
 import { QuillMetricCodeBlock } from '../components/QuillMetricCodeBlock'
 import { GovernanceColumnHeader } from '../governance/GovernanceColumnHeader'
@@ -189,8 +189,8 @@ const topAlignedRow = (): string => '[&>td]:align-top'
 // The API and the classic layout name these rows proposed metrics. This layout names them suggested,
 // because the Metrics tab already uses Proposed for the status of a metric that waits for approval.
 export function CatalogSuggestedMetricsTable(): JSX.Element {
-    const { suggestedRows, sorting } = useValues(catalogSuggestedMetricsLogic)
-    const { setSorting } = useActions(catalogSuggestedMetricsLogic)
+    const { suggestedPage, sorting } = useValues(catalogSuggestedMetricsLogic)
+    const { setSorting, setPage } = useActions(catalogSuggestedMetricsLogic)
     const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set())
 
     const columns = useMemo(() => proposedColumns(expandedKeys), [expandedKeys])
@@ -211,17 +211,25 @@ export function CatalogSuggestedMetricsTable(): JSX.Element {
         <div className="@container min-w-0" data-attr="data-catalog-governance-proposed">
             <DataTable
                 columns={columns}
-                data={suggestedRows}
+                data={suggestedPage.rows}
                 getRowId={(row) => row.key}
-                // The logic sorts whole entries, so that the variants of an entry stay under its first row.
+                // The logic sorts and pages whole entries, so that the variants of an entry stay under its first row.
                 sorting={sorting}
                 onSortingChange={setSorting}
-                pageSize={CATALOG_LAYER_PAGE_SIZE}
                 size="sm"
                 fullWidth
                 onRowClick={toggle}
                 rowClassName={topAlignedRow}
             />
+            {suggestedPage.pageCount > 1 && (
+                <QuillTablePagination
+                    currentPage={suggestedPage.currentPage}
+                    pageCount={suggestedPage.pageCount}
+                    pageSize={suggestedPage.pageSize}
+                    total={suggestedPage.total}
+                    onPageChange={setPage}
+                />
+            )}
         </div>
     )
 }

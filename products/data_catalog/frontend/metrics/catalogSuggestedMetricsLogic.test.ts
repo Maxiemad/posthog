@@ -46,7 +46,7 @@ const SHOWN_EVENT = 'data catalog suggested metrics shown'
 const VARIANTS_OPENED_EVENT = 'data catalog suggested metric variants opened'
 
 describe('catalogSuggestedMetricsLogic', () => {
-    beforeEach(() => {
+    beforeEach(async () => {
         useMocks({
             get: {
                 '/api/projects/:team_id/data_catalog/metrics/': { results: [], next: null },
@@ -57,6 +57,7 @@ describe('catalogSuggestedMetricsLogic', () => {
         })
         initKeaTests()
         catalogMetricsLogic.mount()
+        await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
     })
 
     it('narrows the suggestions with the search and hides them behind a filter of the Metrics tab', async () => {
@@ -107,6 +108,8 @@ describe('catalogSuggestedMetricsLogic', () => {
         ['not loaded', [500], 'failed'],
     ])('shows the list state when the list is %s', async (_, response, expected) => {
         useMocks({ get: { [LIST_URL]: response } })
+        // The Metrics tab logic that beforeEach mounts loads the list, so a fresh context loads it from this mock.
+        initKeaTests()
         const logic = catalogSuggestedMetricsLogic()
         logic.mount()
         await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
@@ -120,7 +123,7 @@ describe('catalogSuggestedMetricsLogic', () => {
         logic.mount()
         await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
         const rows = (): [string, number, number][] =>
-            logic.values.suggestedRows.map((row) => [row.suggestionId, row.variantIndex, row.variants])
+            logic.values.suggestedPage.rows.map((row) => [row.suggestionId, row.variantIndex, row.variants])
         expect(rows()).toEqual([
             ['purchase_revenue-0', 0, 3],
             ['trial_starts-0', 0, 1],
@@ -143,5 +146,36 @@ describe('catalogSuggestedMetricsLogic', () => {
             ['trial_starts-0', 0, 1],
             ['purchase_revenue-0', 0, 3],
         ])
+    })
+
+    it('pages whole entries, so that open variants neither change the page count nor split across pages', async () => {
+        const entries = [
+            entry('purchase_revenue', 'Total purchase amount.', 9, 3),
+            ...['trial_starts', 'signups', 'churned_teams', 'active_users', 'invites_sent'].map((name, index) =>
+                entry(name, `How many ${name}.`, 8 - index)
+            ),
+        ]
+        useMocks({ get: { [LIST_URL]: { enabled: true, results: entries } } })
+        initKeaTests()
+        const logic = catalogSuggestedMetricsLogic()
+        logic.mount()
+        await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
+
+        logic.actions.toggleVariants('purchase_revenue')
+
+        expect(logic.values.suggestedPage).toMatchObject({ total: 6, currentPage: 1, pageCount: 2 })
+        expect(logic.values.suggestedPage.rows.map((row) => row.suggestionId)).toEqual([
+            'purchase_revenue-0',
+            'purchase_revenue-1',
+            'purchase_revenue-2',
+            'trial_starts-0',
+            'signups-0',
+            'churned_teams-0',
+            'active_users-0',
+        ])
+
+        logic.actions.setPage(2)
+
+        expect(logic.values.suggestedPage.rows.map((row) => row.suggestionId)).toEqual(['invites_sent-0'])
     })
 })

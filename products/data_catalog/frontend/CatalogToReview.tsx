@@ -39,20 +39,9 @@ function CatalogToReviewRows({ suggestedMetricCount }: SuggestedMetricsProps): J
     return <CatalogToReviewWithSuggestions suggestedMetricCount={suggestedMetricCount} />
 }
 
-function CatalogToReviewWithSuggestedMetrics(): JSX.Element | null {
+export function CatalogToReview(): JSX.Element | null {
+    // The list holds no entries for a person who does not have proposed metrics, so the count is then 0.
     const { entries } = useValues(metricSuggestionsLogic)
 
     return <CatalogToReviewRows suggestedMetricCount={entries.length} />
-}
-
-export function CatalogToReview(): JSX.Element | null {
-    const { featureFlags } = useValues(featureFlagLogic)
-
-    // The Suggested list shows only in the layered Metrics tab, which the usage flag turns on. The count links to
-    // that list, so it waits for the same flag.
-    if (!featureFlags[FEATURE_FLAGS.DATA_CATALOG_USAGE]) {
-        return <CatalogToReviewRows suggestedMetricCount={0} />
-    }
-
-    return <CatalogToReviewWithSuggestedMetrics />
 }

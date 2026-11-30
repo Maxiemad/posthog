@@ -321,6 +321,7 @@ const meta: Meta<typeof DataCatalogScene> = {
                     },
                     '/api/projects/:team_id/data_quality_checks/failing_count/': { count: 0 },
                     '/api/projects/:team_id/data_catalog/metrics/': { results: metrics, count: metrics.length },
+                    '/api/projects/:team_id/data_catalog/metric_suggestions/': { enabled: false, results: [] },
                     '/api/projects/:team_id/warehouse_view_links/': { results: viewLinks, count: viewLinks.length },
                     '/api/organizations/:organization_id/members/': {
                         results: [{ id: 'member-1', user: owner, level: 8 }],
@@ -403,12 +404,8 @@ export const OverviewWithSuggestions: Story = {
     },
 }
 
+// No usage flag: the server's answer that proposed metrics are on for the person is enough to show the list.
 const suggestedMetricsParameters = (suggestions: MetricSuggestionListApi): Story['parameters'] => ({
-    featureFlags: [
-        FEATURE_FLAGS.TODAY_RAIL_NAV,
-        FEATURE_FLAGS.DATA_CATALOG_RESTRUCTURE,
-        FEATURE_FLAGS.DATA_CATALOG_USAGE,
-    ],
     msw: { mocks: { get: { '/api/projects/:team_id/data_catalog/metric_suggestions/': suggestions } } },
 })
 

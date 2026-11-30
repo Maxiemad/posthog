@@ -2,11 +2,6 @@ import { useActions, useValues } from 'kea'
 
 import { Skeleton, cn } from '@posthog/quill'
 
-import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
-import { userHasAccess } from 'lib/utils/accessControlUtils'
-
-import { AccessControlLevel, AccessControlResourceType } from '~/types'
-
 import { ModelsOverviewErrorCallout } from 'products/data_modeling/frontend/ModelsOverviewErrorCallout'
 import { dataQualityOverviewLogic } from 'products/data_quality/frontend/overview/dataQualityOverviewLogic'
 
@@ -50,10 +45,15 @@ function ChecksLoadError(): JSX.Element | null {
     )
 }
 
-function MetricsContent({ layered }: { layered: boolean }): JSX.Element {
+function MetricsContent(): JSX.Element {
     const { allMetrics, allMetricsLoading, metricsLoadState } = useValues(metricsLogic)
+    const { layered } = useValues(catalogMetricsLogic)
     const { loadMetrics } = useActions(metricsLogic)
     if (allMetrics.length > 0) {
+        // The rows wait for the layout, so that the long list does not show and then split into short lists.
+        if (layered === null) {
+            return <LoadingRows />
+        }
         return layered ? <CatalogMetricsLayers /> : <CatalogMetricsTable list="all" />
     }
     // The empty state reloads metrics on each window focus. Keeping it mounted through that reload
@@ -90,25 +90,21 @@ function MetricsNotice(): JSX.Element | null {
 }
 
 export function CatalogMetricsSection(): JSX.Element {
-    const { selectedMetricIds } = useValues(catalogMetricsLogic)
+    const { selectedMetricIds, layered } = useValues(catalogMetricsLogic)
     const { catalogEmpty } = useValues(metricsLogic)
-    // The usage flag turns one long list into short lists: suggested, proposed, then approved metrics.
-    const layered = useFeatureFlag('DATA_CATALOG_USAGE')
-    // A suggestion shows SQL over warehouse tables, so it needs the access that the usage scan results need.
-    const suggestionsAvailable =
-        layered && userHasAccess(AccessControlResourceType.WarehouseObjects, AccessControlLevel.Viewer)
 
     return (
         <section aria-label="Metrics" className="flex flex-col gap-3" data-attr="data-catalog-metrics">
             <MetricsNotice />
             {/* Search and filters have nothing to act on in an empty catalog that has no suggestions. */}
-            {catalogEmpty ? suggestionsAvailable && <SuggestionsToolbar /> : <CatalogMetricsToolbar />}
+            {catalogEmpty ? <SuggestionsToolbar /> : <CatalogMetricsToolbar />}
             <ChecksLoadError />
             {/* The padded last row of each table adds to the gap above the next heading. This padding gives the
                 first heading the same visible space below the toolbar. */}
             <div className={cn('flex flex-col gap-6', layered && 'pt-5')}>
-                {suggestionsAvailable && <CatalogSuggestedMetrics />}
-                <MetricsContent layered={layered} />
+                {/* The server leaves out each suggestion that reads a table the person may not query. */}
+                {layered && <CatalogSuggestedMetrics />}
+                <MetricsContent />
             </div>
             {selectedMetricIds.length > 0 && <CatalogMetricsBulkBar />}
         </section>

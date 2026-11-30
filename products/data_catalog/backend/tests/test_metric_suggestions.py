@@ -369,7 +369,7 @@ class TestMetricSuggestionAPI(APIBaseTest):
     @parameterized.expand(
         [
             ("no_denied_table", set(), {"event_count": ["chart001"], "paidRevenue": ["chart001"]}),
-            # The draft of paid_revenue names no denied table, but the query of its measure reads one.
+            # The draft of paidRevenue names no denied table, but the query of its measure reads one.
             ("a_denied_table", {"billing"}, {"event_count": ["chart001"]}),
         ]
     )
@@ -388,7 +388,7 @@ class TestMetricSuggestionAPI(APIBaseTest):
         self._store(
             _proposal("paidRevenue", charts),
             _proposal("event_count", charts),
-            sample_sql={"digest-paid_revenue": "select sum(amount) from billing"},
+            sample_sql={"digest-paidRevenue": "select sum(amount) from billing"},
         )
 
         with patch(_UI_FLAG, return_value=True):

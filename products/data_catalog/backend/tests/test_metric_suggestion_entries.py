@@ -31,9 +31,14 @@ class TestEntriesByName(SimpleTestCase):
     @parameterized.expand(
         [
             (
-                "names_equal_up_to_case_and_white_space_share_an_entry",
-                [("user signups", 3.0), ("User  Signups", 2.0), (" user signups\n", 1.0)],
-                [("user signups", [("user signups", 3.0), ("User  Signups", 2.0), (" user signups\n", 1.0)])],
+                "spellings_of_one_name_share_an_entry_also_from_rows_stored_before_camel_case",
+                [("userSignups", 4.0), ("user_signups", 3.0), ("User  Signups", 2.0), (" USER SIGNUPS\n", 1.0)],
+                [
+                    (
+                        "userSignups",
+                        [("userSignups", 4.0), ("user_signups", 3.0), ("User  Signups", 2.0), (" USER SIGNUPS\n", 1.0)],
+                    )
+                ],
             ),
             (
                 "an_entry_takes_the_place_of_its_best_variant_and_ranks_its_variants",

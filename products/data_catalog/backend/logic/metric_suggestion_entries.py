@@ -10,10 +10,12 @@ from ..facade.contracts import SuggestedMetric, SuggestedMetricEntry
 from .metric_suggestions import metric_suggestions_for_reader
 from .usage_proposed_metrics import proposal_rank
 from .usage_snapshots import UsageReader
+from .usage_uncovered import camel_case_name
 
 
 def _name_key(name: str) -> str:
-    return " ".join(name.split()).casefold()
+    # Rows from runs before drafted names became camelCase keep their old spelling, such as user_signups.
+    return camel_case_name(name).casefold()
 
 
 def entries_by_name(suggestions: Iterable[SuggestedMetric]) -> list[SuggestedMetricEntry]:

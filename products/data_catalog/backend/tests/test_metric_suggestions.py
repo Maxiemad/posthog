@@ -124,9 +124,12 @@ class TestSuggestMetricsForTeam(BaseTest):
         shapes: list[HumanShape],
         agent_runs: list[AgentRun] | None = None,
         during: Mapping[str, Callable[[], None]] | None = None,
+        holder: str = "weekly-run",
     ) -> SuggestionRun:
         with self._week(drafter, shapes, agent_runs or [], during):
-            return async_to_sync(suggest_metrics_for_team)(team_id=self.team.id, window=WINDOW, heartbeat=lambda: None)
+            return async_to_sync(suggest_metrics_for_team)(
+                team_id=self.team.id, window=WINDOW, heartbeat=lambda: None, holder=holder
+            )
 
     def test_a_later_run_drafts_only_new_measures_and_replaces_the_list(self) -> None:
         # A draft from an earlier model is drafted again.
@@ -248,3 +251,32 @@ class TestSuggestMetricsForTeam(BaseTest):
         assert result == SuggestionRun(skipped=True)
         assert len(drafter.prompts) == expected_prompts
         assert not MetricSuggestion.objects.for_team(self.team.id).exists()
+
+    @parameterized.expand(
+        [
+            ("another_run_skips_the_project", "manual-run", True),
+            ("a_retry_of_the_holding_attempt_takes_it_over", "weekly-run", False),
+        ]
+    )
+    def test_a_run_skips_a_project_while_another_run_holds_it(
+        self, _name: str, second_holder: str, second_skipped: bool
+    ) -> None:
+        started = False
+        second: list[SuggestionRun] = []
+
+        def start_second_run() -> None:
+            # A second run that is not skipped reads the agent SQL too, so only the first read starts it.
+            nonlocal started
+            if started:
+                return
+            started = True
+            second.append(
+                async_to_sync(suggest_metrics_for_team)(
+                    team_id=self.team.id, window=WINDOW, heartbeat=lambda: None, holder=second_holder
+                )
+            )
+
+        first = self._run(_Drafter(), [self._shape(1, REVENUE)], during={"agent_runs": start_second_run})
+        next_week = self._run(_Drafter(), [self._shape(1, REVENUE)], holder="next-week-run")
+
+        assert (first.skipped, second[0].skipped, next_week.skipped) == (False, second_skipped, False)

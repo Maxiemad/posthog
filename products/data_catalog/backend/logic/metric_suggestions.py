@@ -7,6 +7,7 @@ every region. It shares no step with the usage scan.
 import asyncio
 import dataclasses
 from collections.abc import Callable, Iterable, Mapping
+from datetime import timedelta
 
 from django.db import connection, transaction
 
@@ -17,6 +18,7 @@ from posthog.dataclasses import frozen
 from posthog.llm.gateway_client import build_async_anthropic_client, team_distinct_id
 from posthog.models import Team
 from posthog.models.scoping.manager import resolve_effective_team_id
+from posthog.redis import get_client
 from posthog.sync import database_sync_to_async
 
 from ..facade.contracts import ProposedMetric, UncoveredGroup
@@ -40,7 +42,31 @@ from .usage_uncovered import (
 
 logger = structlog.get_logger(__name__)
 
+# The limit of one attempt of the team step. Sized to the page cap of human query shapes, which the step parses one
+# by one, plus the drafts. The project's run reservation lasts this long, so it outlives the attempt that holds it.
+TEAM_RUN_TIMEOUT = timedelta(hours=2)
+
 _PROPOSAL_ADAPTER = TypeAdapter(ProposedMetric)
+
+# Takes the reservation, or renews it for its own holder. A retry of an attempt that died keeps its holder, so the
+# retry takes over the reservation that the dead attempt left.
+_RESERVE_RUN_SCRIPT = """
+if redis.call("set", KEYS[1], ARGV[1], "NX", "EX", ARGV[2]) then
+    return 1
+end
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    redis.call("expire", KEYS[1], ARGV[2])
+    return 1
+end
+return 0
+"""
+# Only the holder releases, so a run that outlived its reservation cannot free the reservation of a later run.
+_RELEASE_RUN_SCRIPT = """
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("del", KEYS[1])
+end
+return 0
+"""
 
 
 class DraftsUnavailable(Exception):
@@ -156,7 +182,7 @@ def _readable(drafts: Mapping[str, ProposalDraft | None]) -> dict[str, ProposalD
     }
 
 
-async def suggest_metrics_for_team(
+async def _suggest_metrics_for_team(
     *, team_id: int, window: UsageWindow, heartbeat: Callable[[], None]
 ) -> SuggestionRun:
     """Fold the window's human and agent SQL into measures, draft the top uncovered measures that have no
@@ -226,3 +252,45 @@ async def suggest_metrics_for_team(
     return SuggestionRun(
         skipped=False, drafted=len(new_drafts), proposals=len(proposals), draft_failures=drafted.failed
     )
+
+
+def _run_reservation_key(canonical_team_id: int) -> str:
+    return f"data-catalog-proposed-metrics-run:{canonical_team_id}"
+
+
+def _reserve_run(canonical_team_id: int, holder: str) -> bool:
+    return bool(
+        get_client().eval(
+            _RESERVE_RUN_SCRIPT,
+            1,
+            _run_reservation_key(canonical_team_id),
+            holder,
+            int(TEAM_RUN_TIMEOUT.total_seconds()),
+        )
+    )
+
+
+def _release_run(canonical_team_id: int, holder: str) -> None:
+    try:
+        get_client().eval(_RELEASE_RUN_SCRIPT, 1, _run_reservation_key(canonical_team_id), holder)
+    except Exception:
+        # The reservation expires on its own, so a failed release only delays the next run of the project.
+        logger.warning("data_catalog_proposed_metrics_release_failed", team_id=canonical_team_id, exc_info=True)
+
+
+async def suggest_metrics_for_team(
+    *, team_id: int, window: UsageWindow, heartbeat: Callable[[], None], holder: str
+) -> SuggestionRun:
+    """Run the team's step while it holds the project's run reservation. Skip the team when another run holds it.
+
+    The weekly run and a manual run both pass here, and two runs for one project would repeat the same model calls.
+    ``holder`` names the attempt, and a retry of the attempt keeps the same holder.
+    """
+    canonical_team_id = await database_sync_to_async(resolve_effective_team_id, thread_sensitive=False)(team_id)
+    if not await asyncio.to_thread(_reserve_run, canonical_team_id, holder):
+        logger.info("data_catalog_proposed_metrics_team_reserved", team_id=team_id)
+        return SuggestionRun(skipped=True)
+    try:
+        return await _suggest_metrics_for_team(team_id=team_id, window=window, heartbeat=heartbeat)
+    finally:
+        await asyncio.to_thread(_release_run, canonical_team_id, holder)

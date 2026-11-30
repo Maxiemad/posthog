@@ -24,8 +24,11 @@ async def list_proposed_metrics_teams() -> list[int]:
 
 @activity.defn(name="data-catalog-proposed-metrics-suggest-for-team")
 async def suggest_for_team(input: SuggestTeamInput) -> SuggestionRun:
+    info = activity.info()
     return await suggest_metrics_for_team(
         team_id=input.team_id,
         window=UsageWindow(start=input.window_start, end=input.window_end),
         heartbeat=activity.heartbeat,
+        # Each retry of this activity keeps these ids, so a retry takes over the reservation of a dead attempt.
+        holder=f"{info.workflow_id}/{info.workflow_run_id}/{info.activity_id}",
     )

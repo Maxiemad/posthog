@@ -9760,6 +9760,20 @@ class TestFeatureFlagPropertyAccessControl(APIBaseTest):
 
         self.assertEqual(response.status_code, 200, response.json())
 
+    def test_write_by_a_user_outside_the_organization_is_refused(self):
+        restrict_properties(self, [SALARY])
+        flag = self._create_flag([{"properties": [], "rollout_percentage": 100}])
+        former_member = User.objects.create_and_join(self.organization, "former@example.com", "password123")
+        self.organization.memberships.filter(user=former_member).delete()
+        groups = [{"properties": [SALARY_CONDITION], "rollout_percentage": 100}]
+
+        with self.assertRaises(ValidationError) as caught:
+            update_flag(flag, {"filters": {"groups": groups}}, team=self.team, user=former_member)
+
+        self.assertIn("no longer a member", str(caught.exception.detail))
+        flag.refresh_from_db()
+        self.assertEqual(flag.filters["groups"], [{"properties": [], "rollout_percentage": 100}])
+
 
 class TestCohortGenerationForFeatureFlag(APIBaseTest, ClickhouseTestMixin):
     """

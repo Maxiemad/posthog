@@ -16,9 +16,15 @@ from posthog.constants import AvailableFeature
 from posthog.models import User
 from posthog.models.organization import OrganizationMembership
 
+from products.access_control.backend.facade.contracts import PropertyAccessLevel
 from products.access_control.backend.models.access_control import AccessControl
 from products.approvals.backend.models import ApprovalPolicy, ChangeRequest, ChangeRequestState
 from products.feature_flags.backend.api.scheduled_change import ScheduledChangeSerializer
+from products.feature_flags.backend.api.test.feature_flag_write_test_helpers import (
+    SALARY,
+    SALARY_CONDITION,
+    restrict_properties,
+)
 from products.feature_flags.backend.models.feature_flag import FeatureFlag
 from products.feature_flags.backend.models.scheduled_change import ScheduledChange
 
@@ -791,6 +797,110 @@ class TestScheduledChange(APIBaseTest):
         assert scheduled_change.scheduled_at == original_scheduled_at, (
             f"scheduled_at changed to {scheduled_change.scheduled_at} (status={response.status_code})"
         )
+
+
+class TestScheduledChangeRestrictedProperties(APIBaseTest):
+    RESTRICTED_PAYLOAD = {
+        "operation": "add_release_condition",
+        "value": {"groups": [{"properties": [SALARY_CONDITION], "rollout_percentage": 100}]},
+    }
+
+    @parameterized.expand(
+        [
+            ("create_without_access", "create", None, status.HTTP_400_BAD_REQUEST),
+            ("create_with_access", "create", PropertyAccessLevel.READ, status.HTTP_201_CREATED),
+            ("replace_payload_without_access", "replace_payload", None, status.HTTP_400_BAD_REQUEST),
+            ("replace_payload_with_access", "replace_payload", PropertyAccessLevel.READ, status.HTTP_200_OK),
+            ("retime_without_access", "retime", None, status.HTTP_200_OK),
+        ]
+    )
+    def test_member_schedules_a_condition_on_a_restricted_property(self, _name, action, member, expected_status):
+        restrict_properties(self, [SALARY], member=member)
+        flag = FeatureFlag.objects.create(
+            team=self.team,
+            created_by=self.user,
+            key="scheduled-flag",
+            filters={"groups": [{"properties": [], "rollout_percentage": 100}]},
+        )
+        url = f"/api/projects/{self.team.id}/scheduled_changes/"
+        scheduled_at = timezone.now() + timedelta(days=1)
+
+        if action == "create":
+            response = self.client.post(
+                url,
+                {
+                    "record_id": str(flag.id),
+                    "model_name": "FeatureFlag",
+                    "scheduled_at": scheduled_at.isoformat(),
+                    "payload": self.RESTRICTED_PAYLOAD,
+                },
+                format="json",
+            )
+        else:
+            scheduler = User.objects.create_and_join(self.organization, "scheduler@example.com", "password123")
+            schedule = ScheduledChange.objects.create(
+                team=self.team,
+                record_id=str(flag.id),
+                model_name="FeatureFlag",
+                payload=self.RESTRICTED_PAYLOAD
+                if action == "retime"
+                else {"operation": "update_status", "value": True},
+                scheduled_at=scheduled_at,
+                created_by=scheduler,
+            )
+            edit = (
+                {"scheduled_at": (scheduled_at + timedelta(days=1)).isoformat()}
+                if action == "retime"
+                else {"payload": self.RESTRICTED_PAYLOAD}
+            )
+            response = self.client.patch(f"{url}{schedule.id}/", edit, format="json")
+
+        assert response.status_code == expected_status, response.json()
+        if expected_status == status.HTTP_400_BAD_REQUEST:
+            assert response.json()["code"] == "restricted_property"
+        stored_payloads = list(ScheduledChange.objects.filter(record_id=str(flag.id)).values_list("payload", flat=True))
+        assert (self.RESTRICTED_PAYLOAD in stored_payloads) == (expected_status != status.HTTP_400_BAD_REQUEST)
+
+    @parameterized.expand(
+        [
+            (
+                "keeps_the_stored_conditions",
+                {"operation": "update_variants", "value": {"variants": [], "payloads": {}}},
+                status.HTTP_201_CREATED,
+            ),
+            (
+                "adds_a_condition_next_to_them",
+                {
+                    "operation": "add_release_condition",
+                    "value": {"groups": [{"properties": [{"key": "email", "value": "a@example.com"}]}]},
+                },
+                status.HTTP_400_BAD_REQUEST,
+            ),
+        ]
+    )
+    def test_member_schedules_a_change_to_a_flag_already_using_a_restricted_property(
+        self, _name, payload, expected_status
+    ):
+        restrict_properties(self, [SALARY])
+        flag = FeatureFlag.objects.create(
+            team=self.team,
+            created_by=self.user,
+            key="restricted-flag",
+            filters={"groups": [{"properties": [SALARY_CONDITION], "rollout_percentage": 100}]},
+        )
+
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/scheduled_changes/",
+            {
+                "record_id": str(flag.id),
+                "model_name": "FeatureFlag",
+                "scheduled_at": (timezone.now() + timedelta(days=1)).isoformat(),
+                "payload": payload,
+            },
+            format="json",
+        )
+
+        assert response.status_code == expected_status, response.json()
 
 
 class TestScheduledChangeApprovalVisibility(APIBaseTest):

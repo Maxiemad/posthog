@@ -15,7 +15,7 @@ from products.approvals.backend.models import ChangeRequest, ChangeRequestState
 from products.approvals.backend.presentation.mixins import ApprovalHandlingMixin
 from products.approvals.backend.scheduled_changes import gate_scheduled_change
 from products.approvals.backend.serializers import ChangeRequestSummarySerializer
-from products.feature_flags.backend.api.feature_flag import CanEditFeatureFlag
+from products.feature_flags.backend.api.feature_flag import CanEditFeatureFlag, reject_unreadable_scheduled_change
 from products.feature_flags.backend.facade.config import detect_config_format
 from products.feature_flags.backend.models.feature_flag import FeatureFlag
 from products.feature_flags.backend.models.scheduled_change import ScheduledChange
@@ -301,6 +301,7 @@ class ScheduledChangeSerializer(serializers.ModelSerializer):
         if feature_flag is not None:
             validated_data["record_id"] = str(feature_flag.id)
             self._reject_unsupported_target(feature_flag, validated_data.get("payload", {}))
+            reject_unreadable_scheduled_change(feature_flag, validated_data.get("payload", {}), request.user)
 
         # Capture the project's timezone at creation time so cron recurrence resolves
         # wall-clock fields in that timezone, independent of later team.timezone changes.
@@ -340,6 +341,9 @@ class ScheduledChangeSerializer(serializers.ModelSerializer):
         # policy-gated change, which the applier would dispatch with change_request=None (ungated).
         if feature_flag is None or "payload" not in validated_data:
             return super().update(instance, validated_data)
+
+        if validated_data["payload"] != instance.payload:
+            reject_unreadable_scheduled_change(feature_flag, validated_data["payload"], self.context["request"].user)
 
         # Re-gate (which can mint a fresh CR) and bind it in one transaction, mirroring create(): if
         # the row update fails after the new CR is created, the CR — and the old-CR expiry — roll

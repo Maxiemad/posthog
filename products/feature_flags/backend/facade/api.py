@@ -27,6 +27,7 @@ signal the gate skips on (its policies target human-driven changes, and a reques
 caller cannot surface a 409/change request), so ``ApprovalRequired`` is never raised.
 """
 
+import uuid
 from datetime import datetime
 from typing import Any, Literal
 
@@ -46,6 +47,12 @@ from products.feature_flags.backend.api.feature_flag import (
 from products.feature_flags.backend.encrypted_flag_payloads import REDACTED_PAYLOAD_VALUE
 from products.feature_flags.backend.facade.config import detect_config_format
 from products.feature_flags.backend.facade.filters import set_feature_enrollment
+from products.feature_flags.backend.facade.flag_windows import FlagWindow, FlagWindowVerdictInput
+from products.feature_flags.backend.flag_windows.judgment import (
+    MAX_WINDOWS_PER_RUN as MAX_WINDOWS_PER_RUN,
+    record_verdict,
+    suspicious_windows,
+)
 from products.feature_flags.backend.models.feature_flag import FeatureFlag
 from products.feature_flags.backend.ownership import MINTED_OWNER_CONTEXT_KEY, flag_owner_kind
 from products.feature_flags.backend.request_usage import (
@@ -449,3 +456,15 @@ def existing_flag_ids(
     if access_control is not None:
         queryset = access_control.filter_queryset_by_access_level(queryset, include_all_if_admin=True)
     return set(queryset.values_list("id", flat=True))
+
+
+def suspicious_flag_windows(team_id: int, limit: int = MAX_WINDOWS_PER_RUN) -> list[FlagWindow]:
+    """The suspicious observation windows of the team, oldest first, for the flag rollback scout."""
+    return suspicious_windows(team_id, limit)
+
+
+def record_flag_window_verdict(
+    team_id: int, window_id: uuid.UUID, verdict: FlagWindowVerdictInput, now: datetime
+) -> FlagWindow:
+    """Closes a suspicious window with the scout's verdict. Raises `FlagWindowNotFound` or `FlagWindowNotSuspicious`."""
+    return record_verdict(team_id, window_id, verdict, now)

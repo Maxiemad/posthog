@@ -9,7 +9,7 @@ from products.feature_flags.backend.api import (
     staff_team_config,
     staff_teams,
 )
-from products.feature_flags.backend.presentation import request_usage
+from products.feature_flags.backend.presentation import flag_windows, request_usage
 
 
 def register_routes(routers: RouterRegistry) -> None:
@@ -45,6 +45,7 @@ def register_routes(routers: RouterRegistry) -> None:
         r"scheduled_changes", scheduled_change.ScheduledChangeViewSet, "project_scheduled_changes", ["project_id"]
     )
     routers.projects.register(r"flag_value", flag_value.FlagValueViewSet, "project_flag_value", ["project_id"])
+    routers.projects.register(r"flag_windows", flag_windows.FlagWindowViewSet, "project_flag_windows", ["project_id"])
     routers.organizations.register(
         r"feature_flags",
         organization_feature_flag.OrganizationFeatureFlagView,

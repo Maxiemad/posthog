@@ -94,6 +94,7 @@ async function loadSnapshotTools(): Promise<Tool<ZodObjectAny>[]> {
     // agent-feedback is always_available and no longer flag-gated, so it appears regardless.
     const featureFlags = {
         'notebook-app-builder': true,
+        'flag-rollback-windows': true,
         'workflows-resend-import': true,
         'self-driving-usage-display': true,
         'today-rail-nav': true,

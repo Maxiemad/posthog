@@ -1,6 +1,6 @@
 """Exported enums for feature_flags."""
 
-from posthog.enums import LabeledIntEnum
+from posthog.enums import LabeledIntEnum, LabeledStrEnum
 
 
 class FlagEvaluationsMode(LabeledIntEnum):
@@ -45,3 +45,18 @@ SCHEDULED_CHANGE_JOB_TYPE = "scheduled_change"
 # The activity log trigger `job_type` of a flag save that restores a past version. Its `payload` carries
 # `restored_from_version`, the version the flag was set back to.
 VERSION_RESTORE_JOB_TYPE = "version_restore"
+
+
+class FlagWindowVerdict(LabeledStrEnum):
+    """The flag rollback scout's verdict on a suspicious observation window."""
+
+    # The errors come from the edit, so the scout would report it.
+    REPORT = "report", "Report"
+    DISMISS = "dismiss", "Dismiss"
+
+
+class FlagWindowReversibility(LabeledStrEnum):
+    REVERSIBLE = "reversible", "Reversible"
+    IRREVERSIBLE = "irreversible", "Irreversible"
+    # No code search, no usage of the key found, or not enough confidence. The scout treats it as irreversible.
+    UNKNOWN = "unknown", "Unknown"

@@ -231,7 +231,8 @@ class _ComparedWithSecretFields(TraversingVisitor):
                 continue
             values = _StringValues()
             values.visit(operand)
-            self.values.extend(values.values)
+            # An empty value or a bare wildcard, as in `token != ''`, tests for presence and holds no secret.
+            self.values.extend(value for value in values.values if value.strip("% "))
 
 
 class _StringConstants(TraversingVisitor):

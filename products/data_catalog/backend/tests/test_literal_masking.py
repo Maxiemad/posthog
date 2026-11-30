@@ -33,6 +33,11 @@ class TestLiteralMasking(SimpleTestCase):
                 "properties.api_key = '__masked_secret_1__'",
             ),
             (
+                "an_empty_value_or_a_wildcard_compared_with_a_secret_field",
+                "properties.api_key != '' AND properties.token LIKE '%'",
+                "properties.api_key != '' AND properties.token LIKE '%'",
+            ),
+            (
                 "a_secret_field_read_through_a_json_key",
                 "JSONExtractString(properties, 'session_cookie') IN ('abc', 'def')",
                 "JSONExtractString(properties, 'session_cookie') IN ('__masked_secret_1__', '__masked_secret_2__')",

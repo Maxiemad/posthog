@@ -77,6 +77,7 @@ const baseProps: WizardSpendAuditModalViewProps = {
     runDataError: null,
     now: NOW,
     onClose: () => {},
+    onConnectGitHub: () => {},
     onRepositoryChange: () => {},
     onStart: () => {},
     onRetrySetup: () => {},

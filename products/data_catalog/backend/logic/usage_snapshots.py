@@ -32,6 +32,7 @@ from ..facade.contracts import (
     MetricUsage,
     ProposedMetric,
     SectionFailure,
+    SuggestedMetric,
     TableSource,
     TopicCluster,
     TopicSessionCounts,
@@ -191,12 +192,25 @@ def _tables_named(sql: str) -> frozenset[str] | None:
         return None
 
 
+@frozen
+class MeasureSample:
+    """What a read checks of one measure of a proposal: an example query and the drafted definition."""
+
+    fingerprint_digest: str
+    sample_sql: str
+    draft_definition: str | None
+
+
+def _measure_sql_visible(*, sample_sql: str, draft_definition: str | None, reader: UsageReader) -> bool:
+    return not stored_sql_hidden(sample_sql, reader.denied_tables, cut_at=STORED_SAMPLE_SQL_CHARS) and not (
+        draft_definition and sql_reads_denied_table(draft_definition, reader.denied_tables)
+    )
+
+
 def _group_visible(group: UncoveredGroup, reader: UsageReader) -> bool:
     return (
-        (group.matched_metric_id is None or group.matched_metric_id in reader.visible_metric_ids)
-        and not stored_sql_hidden(group.sample_sql, reader.denied_tables, cut_at=STORED_SAMPLE_SQL_CHARS)
-        and not (group.draft_definition and sql_reads_denied_table(group.draft_definition, reader.denied_tables))
-    )
+        group.matched_metric_id is None or group.matched_metric_id in reader.visible_metric_ids
+    ) and _measure_sql_visible(sample_sql=group.sample_sql, draft_definition=group.draft_definition, reader=reader)
 
 
 def _proposal_visible(
@@ -314,27 +328,56 @@ def _charts_the_reader_may_open(
     ]
 
 
-def _viewable_charts(payload: UsageSnapshotPayload, reader: UsageReader) -> UsageSnapshotPayload:
+def _proposals_with_viewable_charts(proposals: list[ProposedMetric], reader: UsageReader) -> list[ProposedMetric]:
     """Show the top charts the reader may open, and dashboard names only for a reader who may see dashboards.
 
     The scan stores more charts than the tab shows, so a chart the reader may not open leaves its place to the next one.
     """
-    if not payload.proposed_metrics:
-        return payload
-    proposals = payload.proposed_metrics
+    if not proposals:
+        return proposals
     if reader.user_access_control is not None and reader.team is not None and reader.user is not None:
         proposals = _charts_the_reader_may_open(proposals, reader.team, reader.user, reader.user_access_control)
+    return [
+        dataclasses.replace(
+            proposal,
+            charts=proposal.charts[:MAX_CHART_SOURCES],
+            other_charts=proposal.other_charts + max(0, len(proposal.charts) - MAX_CHART_SOURCES),
+        )
+        for proposal in proposals
+    ]
+
+
+def _viewable_charts(payload: UsageSnapshotPayload, reader: UsageReader) -> UsageSnapshotPayload:
+    if not payload.proposed_metrics:
+        return payload
     return dataclasses.replace(
-        payload,
-        proposed_metrics=[
-            dataclasses.replace(
-                proposal,
-                charts=proposal.charts[:MAX_CHART_SOURCES],
-                other_charts=proposal.other_charts + max(0, len(proposal.charts) - MAX_CHART_SOURCES),
-            )
-            for proposal in proposals
-        ],
+        payload, proposed_metrics=_proposals_with_viewable_charts(payload.proposed_metrics, reader)
     )
+
+
+def visible_suggestions(
+    suggestions: list[SuggestedMetric], measures: list[MeasureSample], reader: UsageReader
+) -> list[SuggestedMetric]:
+    """The proposed metrics list through the snapshot read's filters for measures, proposals and charts.
+
+    ``measures`` holds the stored measures of the proposals. As in the snapshot read, a reader with denied tables
+    does not see a proposal with a measure that is not in ``measures``.
+    """
+    shown_measures = {
+        measure.fingerprint_digest
+        for measure in measures
+        if _measure_sql_visible(sample_sql=measure.sample_sql, draft_definition=measure.draft_definition, reader=reader)
+    }
+    hidden_measures = {measure.fingerprint_digest for measure in measures} - shown_measures
+    kept = [
+        suggestion
+        for suggestion in suggestions
+        if _proposal_visible(suggestion.proposal, shown_measures, hidden_measures, reader)
+    ]
+    proposals = _proposals_with_viewable_charts([suggestion.proposal for suggestion in kept], reader)
+    return [
+        dataclasses.replace(suggestion, proposal=proposal) for suggestion, proposal in zip(kept, proposals, strict=True)
+    ]
 
 
 def metric_usage(team_id: int, metric_id: UUID, reader: UsageReader) -> MetricUsage | None:

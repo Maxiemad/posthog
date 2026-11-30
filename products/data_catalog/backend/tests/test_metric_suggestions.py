@@ -4,31 +4,38 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
-from posthog.test.base import BaseTest
-from unittest.mock import patch
+from posthog.test.base import APIBaseTest, BaseTest
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from asgiref.sync import async_to_sync, sync_to_async
 from parameterized import parameterized
+from rest_framework import status
+from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from posthog.models import Organization, Team, User
 from posthog.models.oauth import OAuthApplication
 from posthog.temporal.oauth import SIGNALS_APP_CLIENT_ID_DEV
 
-from products.data_catalog.backend.facade.contracts import AgentSource
+from products.data_catalog.backend.facade.contracts import AgentSource, ChartSource, ProposedMetric
 from products.data_catalog.backend.logic import metric_suggestions, usage_uncovered
 from products.data_catalog.backend.logic.agent_query_log import AgentRun
 from products.data_catalog.backend.logic.measure_fingerprint import extract_measures
 from products.data_catalog.backend.logic.metric_suggestions import (
     DraftsUnavailable,
     SuggestionRun,
+    dismiss_suggestion,
+    store_suggestions,
     suggest_metrics_for_team,
     suggested_metrics,
 )
 from products.data_catalog.backend.logic.usage_adjusted import AgentQuery
-from products.data_catalog.backend.logic.usage_snapshots import UsageWindow
-from products.data_catalog.backend.logic.usage_uncovered import DRAFT_MODEL, HumanShape
+from products.data_catalog.backend.logic.usage_snapshots import UsageReader, UsageWindow
+from products.data_catalog.backend.logic.usage_uncovered import DRAFT_MODEL, HumanShape, ProposalDraft
 from products.data_catalog.backend.models import MetricSuggestion
+from products.data_catalog.backend.temporal.proposed_metrics.types import ProposedMetricsInput
+from products.product_analytics.backend.facade.models import Insight
 
 REVENUE = "SELECT sum(properties.amount) FROM events WHERE event = 'purchase' AND properties.paid = true"
 ERRORS = "SELECT count() FROM events WHERE event = '$exception' AND properties.level = 'fatal'"
@@ -162,12 +169,12 @@ class TestSuggestMetricsForTeam(BaseTest):
             lists.append(suggested_metrics(self.team.id))
 
         assert [len(drafter.prompts) for drafter in drafters] == [2, 1, 0]
-        assert [[proposal.name for proposal in proposals] for proposals in lists] == [
+        assert [[suggestion.proposal.name for suggestion in suggestions] for suggestions in lists] == [
             ["paidRevenue"],
             ["paidRevenue", "proSessionLength"],
             ["proSessionLength"],
         ]
-        assert lists[0][0].agents == AgentSource(people=1, sessions=1, runs=3)
+        assert lists[0][0].proposal.agents == AgentSource(people=1, sessions=1, runs=3)
         assert sorted(MetricSuggestion.objects.for_team(self.team.id).values_list("name", "noise", "draft_model")) == [
             ("", True, DRAFT_MODEL),
             ("paidRevenue", False, DRAFT_MODEL),
@@ -220,9 +227,9 @@ class TestSuggestMetricsForTeam(BaseTest):
             kept = suggested_metrics(self.team.id)
             partial = self._run(_Drafter(failing=frozenset({"$exception"})), [*shapes, self._shape(3, DURATION)])
 
-        assert [proposal.name for proposal in stored] == ["paidRevenue"]
+        assert [suggestion.proposal.name for suggestion in stored] == ["paidRevenue"]
         assert kept == stored
-        assert (partial.draft_failures, [proposal.name for proposal in suggested_metrics(self.team.id)]) == (
+        assert (partial.draft_failures, [item.proposal.name for item in suggested_metrics(self.team.id)]) == (
             1,
             ["paidRevenue", "proSessionLength"],
         )
@@ -280,3 +287,164 @@ class TestSuggestMetricsForTeam(BaseTest):
         next_week = self._run(_Drafter(), [self._shape(1, REVENUE)], holder="next-week-run")
 
         assert (first.skipped, second[0].skipped, next_week.skipped) == (False, second_skipped, False)
+
+    def test_a_dismissed_proposal_stays_out_after_a_later_run_redrafts_and_stores_it_again(self) -> None:
+        shapes = [self._shape(1, REVENUE), self._shape(3, DURATION)]
+        self._run(_Drafter(), shapes)
+        [revenue] = [item for item in suggested_metrics(self.team.id) if item.proposal.name == "paidRevenue"]
+
+        dismissed = dismiss_suggestion(
+            self.team.id, revenue.id, UsageReader(visible_metric_ids=frozenset(), denied_tables=frozenset())
+        )
+        # A new draft model redrafts every measure, so the run rewrites each stored row.
+        with patch.object(metric_suggestions, "DRAFT_MODEL", "an-invented-newer-model"):
+            self._run(_Drafter(), shapes)
+
+        assert dismissed
+        assert MetricSuggestion.objects.for_team(self.team.id).filter(proposal__name="paidRevenue").exists()
+        assert [item.proposal.name for item in suggested_metrics(self.team.id)] == ["proSessionLength"]
+
+
+_SUGGESTIONS = "products.data_catalog.backend.logic.metric_suggestions"
+_UI_FLAG = f"{_SUGGESTIONS}.posthoganalytics.feature_enabled"
+_COMPUTE_FLAGS = "products.data_catalog.backend.logic.proposed_metrics_gate.posthoganalytics.evaluate_flags"
+
+
+def _proposal(name: str, charts: list[ChartSource] | None = None) -> ProposedMetric:
+    return ProposedMetric(
+        name=name,
+        description="d",
+        definition="select count() from events",
+        measures=1,
+        people=2,
+        built=1,
+        charts=charts or [],
+        other_charts=0,
+        surfaces=[],
+        agents=None,
+        fingerprint_digests=[f"digest-{name}"],
+    )
+
+
+class TestMetricSuggestionAPI(APIBaseTest):
+    def setUp(self) -> None:
+        super().setUp()
+        self.url = f"/api/projects/{self.team.id}/data_catalog/metric_suggestions/"
+        self.temporal = MagicMock()
+        self.temporal.start_workflow = AsyncMock()
+
+    def _store(self, *proposals: ProposedMetric, sample_sql: Mapping[str, str] | None = None) -> None:
+        drafts = {
+            proposal.fingerprint_digests[0]: ProposalDraft(
+                name=proposal.name, description="d", definition=proposal.definition, merge_key=proposal.name
+            )
+            for proposal in proposals
+        }
+        samples = {digest: (sample_sql or {}).get(digest, "select count() from events") for digest in drafts}
+        store_suggestions(self.team.id, drafts, list(proposals), samples)
+
+    def _flags(self, *, ui: bool = True, listed: bool = True) -> Any:
+        payload = {"organization_ids": [str(self.organization.id)] if listed else []}
+        return (
+            patch(_UI_FLAG, return_value=ui),
+            patch(_COMPUTE_FLAGS, return_value=SimpleNamespace(get_flag_payload=lambda _key: payload)),
+            patch(f"{_SUGGESTIONS}.sync_connect", return_value=self.temporal),
+        )
+
+    def test_with_the_flag_off_the_list_says_so_and_the_writes_refuse(self) -> None:
+        self._store(_proposal("paidRevenue"))
+        [suggestion] = suggested_metrics(self.team.id)
+        ui_flag, compute_flags, temporal = self._flags(ui=False)
+
+        with ui_flag, compute_flags, temporal:
+            listed = self.client.get(self.url)
+            refreshed = self.client.post(f"{self.url}refresh/")
+            dismissed = self.client.post(f"{self.url}{suggestion.id}/dismiss/")
+
+        assert listed.json() == {"enabled": False, "results": []}
+        assert (refreshed.status_code, dismissed.status_code) == (status.HTTP_404_NOT_FOUND, status.HTTP_404_NOT_FOUND)
+        assert self.temporal.start_workflow.await_count == 0
+        assert [item.id for item in suggested_metrics(self.team.id)] == [suggestion.id]
+
+    @parameterized.expand(
+        [
+            ("no_denied_table", set(), {"event_count": ["chart001"], "paidRevenue": ["chart001"]}),
+            # The draft of paid_revenue names no denied table, but the query of its measure reads one.
+            ("a_denied_table", {"billing"}, {"event_count": ["chart001"]}),
+        ]
+    )
+    @patch("products.data_catalog.backend.logic.usage_snapshots.Database.create_for")
+    def test_the_list_shows_only_the_proposals_and_charts_the_reader_may_see(
+        self, _name: str, denied: set[str], expected: dict[str, list[str]], create_database: MagicMock
+    ) -> None:
+        create_database.return_value = MagicMock(_denied_tables=denied, get_view_names=MagicMock(return_value=[]))
+        Insight.objects.create(team=self.team, short_id="chart001", name="Revenue chart")
+        charts = [
+            ChartSource(
+                insight_short_id=short_id, insight_name=short_id, dashboard_id=None, dashboard_name=None, people=2
+            )
+            for short_id in ("chart001", "deleted1")
+        ]
+        self._store(
+            _proposal("paidRevenue", charts),
+            _proposal("event_count", charts),
+            sample_sql={"digest-paid_revenue": "select sum(amount) from billing"},
+        )
+
+        with patch(_UI_FLAG, return_value=True):
+            response = self.client.get(self.url)
+
+        assert response.status_code == status.HTTP_200_OK, response.json()
+        assert response.json()["enabled"] is True
+        assert {
+            item["proposal"]["name"]: [chart["insight_short_id"] for chart in item["proposal"]["charts"]]
+            for item in response.json()["results"]
+        } == expected
+
+    @parameterized.expand([("no_ai_consent", False, True), ("not_in_the_rollout", True, False)])
+    def test_refresh_refuses_an_ineligible_project_and_starts_nothing(
+        self, _name: str, ai_approved: bool, listed: bool
+    ) -> None:
+        self.organization.is_ai_data_processing_approved = ai_approved
+        self.organization.save()
+        ui_flag, compute_flags, temporal = self._flags(listed=listed)
+
+        with ui_flag, compute_flags, temporal:
+            response = self.client.post(f"{self.url}refresh/")
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN, response.json()
+        assert self.temporal.start_workflow.await_count == 0
+
+    @parameterized.expand([("from_the_project", False), ("from_an_environment", True)])
+    def test_refresh_starts_one_run_per_project_at_a_time(self, _name: str, from_environment: bool) -> None:
+        team = (
+            Team.objects.create(organization=self.organization, name="Staging", parent_team=self.team)
+            if from_environment
+            else self.team
+        )
+        url = f"/api/projects/{team.id}/data_catalog/metric_suggestions/refresh/"
+        ui_flag, compute_flags, temporal = self._flags()
+
+        with ui_flag, compute_flags, temporal:
+            first = self.client.post(url)
+            self.temporal.start_workflow.side_effect = WorkflowAlreadyStartedError(
+                f"data-catalog-proposed-metrics-team-{self.team.id}", "data-catalog-proposed-metrics"
+            )
+            second = self.client.post(url)
+
+        assert (first.status_code, second.status_code) == (status.HTTP_202_ACCEPTED, status.HTTP_409_CONFLICT)
+        [started, _refused] = self.temporal.start_workflow.await_args_list
+        assert started.args == ("data-catalog-proposed-metrics", ProposedMetricsInput(team_ids=[self.team.id]))
+        assert started.kwargs["id"] == f"data-catalog-proposed-metrics-team-{self.team.id}"
+
+    def test_dismiss_takes_the_suggestion_out_of_the_list(self) -> None:
+        self._store(_proposal("paidRevenue"), _proposal("proSessionLength"))
+
+        with patch(_UI_FLAG, return_value=True):
+            revenue, duration = self.client.get(self.url).json()["results"]
+            dismissed = self.client.post(f"{self.url}{revenue['id']}/dismiss/")
+            unknown = self.client.post(f"{self.url}{uuid4()}/dismiss/")
+            remaining = self.client.get(self.url).json()["results"]
+
+        assert (dismissed.status_code, unknown.status_code) == (status.HTTP_204_NO_CONTENT, status.HTTP_404_NOT_FOUND)
+        assert [item["id"] for item in remaining] == [duration["id"]]

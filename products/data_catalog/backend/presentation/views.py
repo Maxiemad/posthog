@@ -7,6 +7,7 @@ Thin: validate via the serializer, call the facade, serialize the result. Domain
 from functools import reduce
 from operator import or_
 from typing import Any, cast
+from uuid import UUID
 
 from django.contrib.postgres.search import SearchQuery, SearchRank
 from django.db.models import Q, QuerySet
@@ -62,6 +63,7 @@ from .serializers import (
     MetricRunRequestSerializer,
     MetricRunResponseSerializer,
     MetricSerializer,
+    MetricSuggestionListSerializer,
     MetricUsageSerializer,
     PendingReviewCountsSerializer,
     RelationshipProposalSerializer,
@@ -699,6 +701,97 @@ class UsageSnapshotViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
                 status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
         return Response(UsageSnapshotSummarySerializer(snapshot).data, status=status.HTTP_202_ACCEPTED)
+
+
+class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
+    """The project's proposed metrics from the weekly run. A person can start a run now or dismiss a proposal."""
+
+    scope_object = "data_catalog"
+    # A plain ViewSet maps no actions to scopes by default, so API-key requests would 403 without these.
+    scope_object_read_actions = ["list"]
+    scope_object_write_actions = ["refresh", "dismiss"]
+    lookup_value_regex = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+
+    def _require_enabled(self, request: Request) -> None:
+        # A 404 rather than a 403, so the write endpoints stay invisible until the flag is on for the person.
+        if not api.proposed_metrics_enabled(cast(User, request.user), self.team):
+            raise NotFound()
+
+    @extend_schema(responses={200: MetricSuggestionListSerializer})
+    def list(self, request: Request, **kwargs) -> Response:
+        """The project's proposed metrics that you may see. enabled says whether proposed metrics are on for you."""
+        user = cast(User, request.user)
+        if not api.proposed_metrics_enabled(user, self.team):
+            return Response(MetricSuggestionListSerializer({"enabled": False, "results": []}).data)
+        reader = api.usage_reader(self.team, user, self.user_access_control)
+        suggestions = api.metric_suggestions_for_reader(self.team_id, reader)
+        return Response(MetricSuggestionListSerializer({"enabled": True, "results": suggestions}).data)
+
+    @action(
+        detail=False,
+        methods=["POST"],
+        request=None,
+        responses={
+            202: OpenApiResponse(description="The run started. The list changes when the run finishes."),
+            403: OpenApiResponse(
+                description="The user has no query access, or the project can't get proposed metrics: its "
+                "organization is not in the rollout, has not approved AI data processing, or signed a BAA."
+            ),
+            404: OpenApiResponse(description="Proposed metrics are not on for you."),
+            409: OpenApiResponse(description="A manual run is already in progress for this project."),
+            503: OpenApiResponse(description="The rollout list could not be read, so no run started."),
+        },
+        required_scopes=["data_catalog:write", "query:read"],
+    )
+    def refresh(self, request: Request, **kwargs) -> Response:
+        """Start a run of proposed metrics for this project now. The run passes the same checks as the weekly run."""
+        self._require_enabled(request)
+        # The run reads the project's query log. Session users carry no scopes, and AccessControlPermission
+        # checks only the data_catalog resource, so check query RBAC here.
+        if not self.user_access_control.check_access_level_for_resource("query", "viewer"):
+            raise PermissionDenied("You need query access to refresh suggested metrics.")
+        try:
+            api.start_proposed_metrics_run(self.team_id, cast(User, request.user).id)
+        except api.ProjectNotEligible:
+            raise PermissionDenied(
+                "Suggested metrics can't refresh for this project. They need AI data processing approved for "
+                "your organization, and they aren't available to every organization yet."
+            )
+        except api.ProposedMetricsRunInFlight:
+            return Response(
+                {"detail": "Suggested metrics are already refreshing for this project."},
+                status=status.HTTP_409_CONFLICT,
+            )
+        except api.ComputeListUnavailable:
+            return Response(
+                {"detail": "Suggested metrics can't refresh right now. Try again in a few minutes."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        return Response(status=status.HTTP_202_ACCEPTED)
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("id", OpenApiTypes.UUID, OpenApiParameter.PATH, description="ID of the suggestion.")
+        ]
+    )
+    @action(
+        detail=True,
+        methods=["POST"],
+        request=None,
+        responses={
+            204: OpenApiResponse(description="The proposal left the list for everyone in the project."),
+            404: OpenApiResponse(
+                description="Proposed metrics are not on for you, or the list you may see holds no such suggestion."
+            ),
+        },
+    )
+    def dismiss(self, request: Request, pk: str, **kwargs) -> Response:
+        """Dismiss a proposed metric for the whole project. A later run does not bring it back."""
+        self._require_enabled(request)
+        reader = api.usage_reader(self.team, cast(User, request.user), self.user_access_control)
+        if not api.dismiss_suggestion(self.team_id, UUID(pk), reader):
+            raise NotFound("This suggested metric is no longer in the list. Reload the list to see the current ones.")
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class CatalogViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):

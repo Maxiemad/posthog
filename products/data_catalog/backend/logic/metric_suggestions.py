@@ -8,27 +8,34 @@ import asyncio
 import dataclasses
 from collections.abc import Callable, Iterable, Mapping
 from datetime import timedelta
+from uuid import UUID
 
+from django.conf import settings
 from django.db import connection, transaction
 
 import structlog
+import posthoganalytics
 from pydantic import TypeAdapter
+from temporalio.common import RetryPolicy
+from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from posthog.dataclasses import frozen
 from posthog.llm.gateway_client import build_async_anthropic_client, team_distinct_id
-from posthog.models import Team
+from posthog.models import Team, User
 from posthog.models.scoping.manager import resolve_effective_team_id
 from posthog.redis import get_client
 from posthog.sync import database_sync_to_async
+from posthog.temporal.common.client import sync_connect
 
-from ..facade.contracts import ProposedMetric, UncoveredGroup
+from ..facade.contracts import ProposedMetric, SuggestedMetric, UncoveredGroup
+from ..facade.enums import PROPOSED_METRICS_UI_FLAG_KEY
 from ..models import MetricSuggestion
 from .agent_query_log import fetch_agent_runs, scout_client_names
 from .metric_fingerprint import CatalogIndex
-from .proposed_metrics_gate import team_may_compute
+from .proposed_metrics_gate import project_is_eligible, team_may_compute
 from .query_format import readable_sql
 from .usage_proposed_metrics import environment_team_ids, proposal_rank
-from .usage_snapshots import UsageWindow
+from .usage_snapshots import STORED_SAMPLE_SQL_CHARS, MeasureSample, UsageReader, UsageWindow, visible_suggestions
 from .usage_uncovered import (
     DRAFT_MODEL,
     MeasureFolder,
@@ -69,6 +76,14 @@ return 0
 """
 
 
+class ProjectNotEligible(Exception):
+    """The project's organization is not on the compute list, has not approved AI data processing, or signed a BAA."""
+
+
+class ProposedMetricsRunInFlight(Exception):
+    """A manual run for this project has not finished yet."""
+
+
 class DraftsUnavailable(Exception):
     """Every draft call of the run failed, and no candidate measure has a stored draft.
 
@@ -106,12 +121,22 @@ def stored_drafts(team_id: int, digests: Iterable[str]) -> dict[str, ProposalDra
 
 
 def store_suggestions(
-    team_id: int, drafted: Mapping[str, ProposalDraft | None], proposals: list[ProposedMetric]
+    team_id: int,
+    drafted: Mapping[str, ProposalDraft | None],
+    proposals: list[ProposedMetric],
+    sample_sql: Mapping[str, str],
 ) -> None:
     """Store the new drafts and replace the team's list with ``proposals`` in one transaction.
 
     A reader sees the whole old list or the whole new list. A row from an earlier run keeps its draft for reuse.
+    ``sample_sql`` holds an example query of each measure. Each measure of a proposal stores it, because a read of
+    the list checks it against the reader's table access.
     """
+    samples = {
+        digest: sample_sql[digest][:STORED_SAMPLE_SQL_CHARS]
+        for proposal in proposals
+        for digest in proposal.fingerprint_digests
+    }
     canonical_team_id = resolve_effective_team_id(team_id)
     rows = MetricSuggestion.objects.for_team(canonical_team_id, canonical=True)
     new_rows = [
@@ -144,18 +169,70 @@ def store_suggestions(
         rows.filter(proposal__isnull=False).update(proposal=None)
         # The first measure of a proposal ranks highest of its measures, so its row holds the proposal.
         leads = {proposal.fingerprint_digests[0]: proposal for proposal in proposals}
-        lead_rows = list(rows.filter(fingerprint_digest__in=list(leads)))
-        for row in lead_rows:
-            row.proposal = _PROPOSAL_ADAPTER.dump_python(leads[row.fingerprint_digest], mode="json")
-        rows.bulk_update(lead_rows, ["proposal"])
+        changed = list(rows.filter(fingerprint_digest__in=list(samples)))
+        for row in changed:
+            if lead := leads.get(row.fingerprint_digest):
+                row.proposal = _PROPOSAL_ADAPTER.dump_python(lead, mode="json")
+            row.sample_sql = samples[row.fingerprint_digest]
+        rows.bulk_update(changed, ["proposal", "sample_sql"])
 
 
-def suggested_metrics(team_id: int) -> list[ProposedMetric]:
-    """The team's suggestions from the latest run, in list order, before any filter for the reader's access."""
-    payloads = (
-        MetricSuggestion.objects.for_team(team_id).filter(proposal__isnull=False).values_list("proposal", flat=True)
+def suggested_metrics(team_id: int) -> list[SuggestedMetric]:
+    """The team's suggestions from the latest run, in list order, before any filter for the reader's access.
+
+    A proposal that merges a dismissed measure stays out, also after a later run stores it again.
+    """
+    rows = MetricSuggestion.objects.for_team(team_id)
+    dismissed = set(rows.filter(dismissed=True).values_list("fingerprint_digest", flat=True))
+    suggestions = [
+        SuggestedMetric(id=row_id, proposal=_PROPOSAL_ADAPTER.validate_python(payload))
+        for row_id, payload in rows.filter(proposal__isnull=False).values_list("id", "proposal")
+    ]
+    return sorted(
+        (suggestion for suggestion in suggestions if dismissed.isdisjoint(suggestion.proposal.fingerprint_digests)),
+        key=lambda suggestion: proposal_rank(suggestion.proposal),
     )
-    return sorted((_PROPOSAL_ADAPTER.validate_python(payload) for payload in payloads), key=proposal_rank)
+
+
+def proposed_metrics_enabled(user: User, team: Team) -> bool:
+    """The UI gate: whether this person sees the list. The compute gate decides which projects get a run."""
+    return bool(
+        posthoganalytics.feature_enabled(
+            PROPOSED_METRICS_UI_FLAG_KEY,
+            str(user.distinct_id),
+            groups={"organization": str(team.organization_id), "project": str(team.uuid)},
+            send_feature_flag_events=False,
+        )
+    )
+
+
+def metric_suggestions_for_reader(team_id: int, reader: UsageReader) -> list[SuggestedMetric]:
+    suggestions = suggested_metrics(team_id)
+    digests = {digest for suggestion in suggestions for digest in suggestion.proposal.fingerprint_digests}
+    measures = [
+        MeasureSample(fingerprint_digest=digest, sample_sql=sql, draft_definition=definition)
+        for digest, sql, definition in MetricSuggestion.objects.for_team(team_id)
+        .filter(fingerprint_digest__in=digests)
+        .values_list("fingerprint_digest", "sample_sql", "definition")
+    ]
+    return visible_suggestions(suggestions, measures, reader)
+
+
+def dismiss_suggestion(team_id: int, suggestion_id: UUID, reader: UsageReader) -> bool:
+    """Dismiss each measure of a suggestion that the reader sees. Returns False when the reader sees no such suggestion.
+
+    The flag is on the measures, and a run rewrites no flag. So a later run that merges one of the measures into a
+    proposal does not bring that proposal back.
+    """
+    suggestion = next(
+        (shown for shown in metric_suggestions_for_reader(team_id, reader) if shown.id == suggestion_id), None
+    )
+    if suggestion is None:
+        return False
+    MetricSuggestion.objects.for_team(team_id).filter(
+        fingerprint_digest__in=suggestion.proposal.fingerprint_digests
+    ).update(dismissed=True)
+    return True
 
 
 def _fold_query_log_agents(
@@ -248,7 +325,9 @@ async def _suggest_metrics_for_team(
     if not await database_sync_to_async(team_may_compute, thread_sensitive=False)(team_id):
         logger.info("data_catalog_proposed_metrics_team_skipped_before_write", team_id=team_id)
         return SuggestionRun(skipped=True)
-    await database_sync_to_async(store_suggestions, thread_sensitive=False)(team_id, new_drafts, proposals)
+    await database_sync_to_async(store_suggestions, thread_sensitive=False)(
+        team_id, new_drafts, proposals, {group.fingerprint_digest: group.sample_sql for group in candidates}
+    )
     return SuggestionRun(
         skipped=False, drafted=len(new_drafts), proposals=len(proposals), draft_failures=drafted.failed
     )
@@ -294,3 +373,42 @@ async def suggest_metrics_for_team(
         return await _suggest_metrics_for_team(team_id=team_id, window=window, heartbeat=heartbeat)
     finally:
         await asyncio.to_thread(_release_run, canonical_team_id, holder)
+
+
+def start_proposed_metrics_run(team_id: int, user_id: int) -> None:
+    """Start one run for the project of ``team_id``, outside the weekly schedule.
+
+    Raises ProjectNotEligible before it starts anything. The run checks the gate again, so a manual start cannot
+    reach a project that the weekly run would skip.
+    """
+    # The temporal package imports this module through its activities, so a module-level import is a cycle.
+    from ..temporal.proposed_metrics.types import ProposedMetricsInput  # noqa: PLC0415
+    from ..temporal.proposed_metrics.workflows import (  # noqa: PLC0415
+        PROPOSED_METRICS_EXECUTION_TIMEOUT,
+        PROPOSED_METRICS_WORKFLOW_NAME,
+    )
+
+    canonical_team_id = resolve_effective_team_id(team_id)
+    if not project_is_eligible(canonical_team_id):
+        raise ProjectNotEligible()
+    # One id per project, so a second start while a manual run is in flight fails instead of drafting twice.
+    workflow_id = f"{PROPOSED_METRICS_WORKFLOW_NAME}-team-{canonical_team_id}"
+    try:
+        asyncio.run(
+            sync_connect().start_workflow(
+                PROPOSED_METRICS_WORKFLOW_NAME,
+                ProposedMetricsInput(team_ids=[canonical_team_id]),
+                id=workflow_id,
+                task_queue=settings.WEEKLY_DIGEST_TASK_QUEUE,
+                retry_policy=RetryPolicy(maximum_attempts=1),
+                execution_timeout=PROPOSED_METRICS_EXECUTION_TIMEOUT,
+            )
+        )
+    except WorkflowAlreadyStartedError as error:
+        raise ProposedMetricsRunInFlight() from error
+    logger.info(
+        "data_catalog_proposed_metrics_manual_run_started",
+        team_id=canonical_team_id,
+        user_id=user_id,
+        workflow_id=workflow_id,
+    )

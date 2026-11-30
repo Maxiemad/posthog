@@ -32,6 +32,18 @@ class MetricSuggestion(TeamScopedRootMixin, UUIDModel):
     proposal = models.JSONField(
         null=True, blank=True, help_text="The proposal this measure leads in the latest run, or null."
     )
+    sample_sql = models.TextField(
+        blank=True,
+        default="",
+        db_default="",
+        help_text="An example query of the measure from the latest run that proposed it, cut to the stored length. "
+        "A read of the list checks it against the reader's table access.",
+    )
+    dismissed = models.BooleanField(
+        default=False,
+        db_default=False,
+        help_text="A person dismissed a proposal that merges this measure, so the list hides it.",
+    )
 
     class Meta:
         constraints = [

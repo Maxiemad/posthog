@@ -198,6 +198,14 @@ class ProposedMetric:
 
 
 @dataclass(frozen=True)
+class SuggestedMetric:
+    """One entry of the proposed metrics list. ``id`` names the stored row that holds the proposal."""
+
+    id: UUID
+    proposal: ProposedMetric
+
+
+@dataclass(frozen=True)
 class SectionFailure:
     """A scan step that failed after its retries. Its section stays None."""
 

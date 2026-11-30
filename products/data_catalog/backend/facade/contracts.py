@@ -206,6 +206,14 @@ class SuggestedMetric:
 
 
 @dataclass(frozen=True)
+class SuggestedMetricEntry:
+    """The suggestions whose names are equal up to case and white space. The first variant ranks highest."""
+
+    name: str
+    variants: list[SuggestedMetric]
+
+
+@dataclass(frozen=True)
 class SectionFailure:
     """A scan step that failed after its retries. Its section stays None."""
 

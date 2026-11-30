@@ -1,0 +1,28 @@
+"""Group the proposed metrics list by name, so that the list shows each metric name once.
+
+A run can draft several definitions for one measure under one name. Each definition stays a variant of the entry,
+because dismiss acts on the stored row of one definition.
+"""
+
+from collections.abc import Iterable
+
+from ..facade.contracts import SuggestedMetric, SuggestedMetricEntry
+from .metric_suggestions import metric_suggestions_for_reader
+from .usage_proposed_metrics import proposal_rank
+from .usage_snapshots import UsageReader
+
+
+def _name_key(name: str) -> str:
+    return " ".join(name.split()).casefold()
+
+
+def entries_by_name(suggestions: Iterable[SuggestedMetric]) -> list[SuggestedMetricEntry]:
+    """One entry per name, at the list position of its best variant. Inside an entry, the variants keep the list rank."""
+    variants: dict[str, list[SuggestedMetric]] = {}
+    for suggestion in sorted(suggestions, key=lambda suggestion: proposal_rank(suggestion.proposal)):
+        variants.setdefault(_name_key(suggestion.proposal.name), []).append(suggestion)
+    return [SuggestedMetricEntry(name=named[0].proposal.name, variants=named) for named in variants.values()]
+
+
+def metric_suggestion_entries_for_reader(team_id: int, reader: UsageReader) -> list[SuggestedMetricEntry]:
+    return entries_by_name(metric_suggestions_for_reader(team_id, reader))

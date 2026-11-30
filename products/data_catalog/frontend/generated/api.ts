@@ -28,6 +28,7 @@ import type {
     DataCatalogRelationshipProposalApi,
     DataCatalogRelationshipProposalsListParams,
     MetricAvailabilityApi,
+    MetricSuggestionListApi,
     MetricUsageApi,
     PaginatedDataCatalogCertificationListApi,
     PaginatedDataCatalogMetricListApi,
@@ -215,6 +216,58 @@ export const dataCatalogMetricAvailabilityRetrieve = async (
     return apiMutator<MetricAvailabilityApi>(getDataCatalogMetricAvailabilityRetrieveUrl(projectId), {
         ...options,
         method: 'GET',
+    })
+}
+
+export const getDataCatalogMetricSuggestionsListUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/data_catalog/metric_suggestions/`
+}
+
+/**
+ * The project's proposed metrics that you may see. enabled says whether proposed metrics are on for you.
+ */
+export const dataCatalogMetricSuggestionsList = async (
+    projectId: string,
+    options?: RequestInit
+): Promise<MetricSuggestionListApi> => {
+    return apiMutator<MetricSuggestionListApi>(getDataCatalogMetricSuggestionsListUrl(projectId), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getDataCatalogMetricSuggestionsDismissCreateUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/data_catalog/metric_suggestions/${id}/dismiss/`
+}
+
+/**
+ * Dismiss a proposed metric for the whole project. A later run does not bring it back.
+ */
+export const dataCatalogMetricSuggestionsDismissCreate = async (
+    projectId: string,
+    id: string,
+    options?: RequestInit
+): Promise<void> => {
+    return apiMutator<void>(getDataCatalogMetricSuggestionsDismissCreateUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+    })
+}
+
+export const getDataCatalogMetricSuggestionsRefreshCreateUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/data_catalog/metric_suggestions/refresh/`
+}
+
+/**
+ * Start a run of proposed metrics for this project now. The run passes the same checks as the weekly run.
+ */
+export const dataCatalogMetricSuggestionsRefreshCreate = async (
+    projectId: string,
+    options?: RequestInit
+): Promise<void> => {
+    return apiMutator<void>(getDataCatalogMetricSuggestionsRefreshCreateUrl(projectId), {
+        ...options,
+        method: 'POST',
     })
 }
 

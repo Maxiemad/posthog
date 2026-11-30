@@ -173,6 +173,86 @@ export interface MetricAvailabilityApi {
     has_metrics: boolean
 }
 
+export interface ChartSourceApi {
+    /** Short ID of the saved chart, for a link to it. */
+    insight_short_id: string
+    /** Name of the saved chart. */
+    insight_name: string
+    /**
+     * The dashboard that ran the chart, if any.
+     * @nullable
+     */
+    dashboard_id: number | null
+    /**
+     * Name of the dashboard, if any.
+     * @nullable
+     */
+    dashboard_name: string | null
+    /** Distinct people whose visit ran the chart. Viewers count. */
+    people: number
+}
+
+export interface SurfaceSourceApi {
+    /** The web app area that ran the query. Empty when it is unknown. */
+    product: string
+    /** Distinct people who ran the query there. */
+    people: number
+    /** Query runs from that area. */
+    runs: number
+}
+
+export interface AgentSourceApi {
+    /** Distinct people whose agents ran the query, without scouts. */
+    people: number
+    /** Agent sessions that ran the query, without scouts. */
+    sessions: number
+    /** Query runs by agents, without scouts. */
+    runs: number
+}
+
+export interface ProposedMetricApi {
+    /** Proposed metric name. */
+    name: string
+    /** What the proposed metric counts. */
+    description: string
+    /** Proposed HogQL definition. */
+    definition: string
+    /** Recurring measures that this proposal merges. */
+    measures: number
+    /** Distinct people across the measures, without scouts. */
+    people: number
+    /** Runs of the measure that a person saw, in the web app or an agent session. At least the built count. */
+    views: number
+    /** Times a person or an agent wrote the most-built measure in the proposal, as on a measure. */
+    built: number
+    /** The saved charts with the most people. */
+    charts: ChartSourceApi[]
+    /** Saved charts that are not listed in charts. */
+    other_charts: number
+    /** Web app areas that ran it outside a saved chart. */
+    surfaces: SurfaceSourceApi[]
+    /** Agent use, or null when no agent ran it. */
+    agents: AgentSourceApi | null
+    /** How hard the query is to write by hand: 1 low, 2 medium, 3 high, 0 when it does not parse. */
+    complexity: number
+    /** Rank score from complexity, the people who built or viewed the measures, and how many measures the proposal merges. A higher score ranks first. 0 on scans before the score existed. */
+    priority: number
+}
+
+export interface MetricSuggestionApi {
+    /** ID of the suggestion. Send it to dismiss the suggestion. */
+    id: string
+    /** The proposed metric and the places where people use it. */
+    proposal: ProposedMetricApi
+}
+
+export interface MetricSuggestionListApi {
+    /** Whether proposed metrics are on for you. When false, results is empty and the refresh and dismiss endpoints return 404. */
+    enabled: boolean
+    /** The project's proposed metrics from the latest run, best first, without dismissed ones. A proposal is left out when it may read a table or view you can't access. */
+    results: MetricSuggestionApi[]
+}
+
 /**
  * * `user` - user
  * * `ai_generated` - ai_generated
@@ -1007,72 +1087,6 @@ export interface UncoveredGroupApi {
     /** How hard the query is to write by hand: 1 low, 2 medium, 3 high, 0 when it does not parse. */
     complexity: number
     /** Rank score from complexity and the people who built or viewed the measure. A higher score ranks first. 0 on scans before the score existed. */
-    priority: number
-}
-
-export interface ChartSourceApi {
-    /** Short ID of the saved chart, for a link to it. */
-    insight_short_id: string
-    /** Name of the saved chart. */
-    insight_name: string
-    /**
-     * The dashboard that ran the chart, if any.
-     * @nullable
-     */
-    dashboard_id: number | null
-    /**
-     * Name of the dashboard, if any.
-     * @nullable
-     */
-    dashboard_name: string | null
-    /** Distinct people whose visit ran the chart. Viewers count. */
-    people: number
-}
-
-export interface SurfaceSourceApi {
-    /** The web app area that ran the query. Empty when it is unknown. */
-    product: string
-    /** Distinct people who ran the query there. */
-    people: number
-    /** Query runs from that area. */
-    runs: number
-}
-
-export interface AgentSourceApi {
-    /** Distinct people whose agents ran the query, without scouts. */
-    people: number
-    /** Agent sessions that ran the query, without scouts. */
-    sessions: number
-    /** Query runs by agents, without scouts. */
-    runs: number
-}
-
-export interface ProposedMetricApi {
-    /** Proposed metric name. */
-    name: string
-    /** What the proposed metric counts. */
-    description: string
-    /** Proposed HogQL definition. */
-    definition: string
-    /** Recurring measures that this proposal merges. */
-    measures: number
-    /** Distinct people across the measures, without scouts. */
-    people: number
-    /** Runs of the measure that a person saw, in the web app or an agent session. At least the built count. */
-    views: number
-    /** Times a person or an agent wrote the most-built measure in the proposal, as on a measure. */
-    built: number
-    /** The saved charts with the most people. */
-    charts: ChartSourceApi[]
-    /** Saved charts that are not listed in charts. */
-    other_charts: number
-    /** Web app areas that ran it outside a saved chart. */
-    surfaces: SurfaceSourceApi[]
-    /** Agent use, or null when no agent ran it. */
-    agents: AgentSourceApi | null
-    /** How hard the query is to write by hand: 1 low, 2 medium, 3 high, 0 when it does not parse. */
-    complexity: number
-    /** Rank score from complexity, the people who built or viewed the measures, and how many measures the proposal merges. A higher score ranks first. 0 on scans before the score existed. */
     priority: number
 }
 

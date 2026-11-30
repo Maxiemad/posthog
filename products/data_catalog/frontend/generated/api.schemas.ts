@@ -244,6 +244,8 @@ export interface MetricSuggestionApi {
     id: string
     /** The proposed metric and the places where people use it. */
     proposal: ProposedMetricApi
+    /** True when the proposal holds a placeholder such as __masked_secret_1__ in place of a secret. Replace the placeholder before you save the metric. */
+    edit_before_save: boolean
 }
 
 export interface MetricSuggestionListApi {

@@ -1,4 +1,4 @@
-import type { UsageSnapshotApi } from './generated/api.schemas'
+import type { MetricSuggestionListApi, ProposedMetricApi, UsageSnapshotApi } from './generated/api.schemas'
 
 const MORE_METRICS = [
     'Activation rate',
@@ -211,6 +211,36 @@ export const USAGE_SNAPSHOT: UsageSnapshotApi = {
         ],
         failed_sections: [],
     },
+}
+
+const SUGGESTED_PROPOSALS = USAGE_SNAPSHOT.payload.proposed_metrics ?? []
+
+const suggestionId = (index: number): string => `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`
+
+// A run can draft several definitions under one name. The second one here subtracts refunds.
+const NET_PURCHASE_REVENUE: ProposedMetricApi = {
+    ...SUGGESTED_PROPOSALS[0],
+    description: 'Purchase amount after refunds.',
+    definition: "SELECT sum(properties.amount) - sum(properties.refund) FROM events WHERE event = 'purchase'",
+    measures: 1,
+    people: 4,
+    views: 12,
+    built: 37,
+    charts: [],
+    other_charts: 0,
+    surfaces: [{ product: 'sql_editor', people: 4, runs: 37 }],
+    agents: null,
+}
+
+export const METRIC_SUGGESTIONS: MetricSuggestionListApi = {
+    enabled: true,
+    results: SUGGESTED_PROPOSALS.map((proposal, index) => ({
+        name: proposal.name,
+        variants: [
+            { id: suggestionId(index), proposal },
+            ...(index === 0 ? [{ id: suggestionId(SUGGESTED_PROPOSALS.length), proposal: NET_PURCHASE_REVENUE }] : []),
+        ],
+    })),
 }
 
 export const PARTLY_FAILED_USAGE_SNAPSHOT: UsageSnapshotApi = {

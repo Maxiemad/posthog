@@ -38,7 +38,7 @@ export interface NewMetricPrefill {
     sql: string
 }
 
-function proposalRow(proposal: ProposedMetricApi): ProposedRow {
+export function proposalRow(proposal: ProposedMetricApi): ProposedRow {
     return {
         key: `proposal-${proposal.name}`,
         name: proposal.name,

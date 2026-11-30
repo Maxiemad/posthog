@@ -1,9 +1,11 @@
-import { useValues } from 'kea'
+import { useActions, useValues } from 'kea'
 
-import { Text } from '@posthog/quill'
+import { IconRefresh } from '@posthog/icons'
+import { Button, Text } from '@posthog/quill'
 
-import { UsageScanWindow } from '../components/UsageScanWindow'
-import { usageLogic } from '../usageLogic'
+import { ModelsOverviewErrorCallout } from 'products/data_modeling/frontend/ModelsOverviewErrorCallout'
+
+import { metricSuggestionsLogic } from '../metricSuggestionsLogic'
 import { CatalogMetricsLayer } from './CatalogMetricsLayer'
 import { catalogSuggestedMetricsLogic } from './catalogSuggestedMetricsLogic'
 import { CatalogSuggestedMetricsTable } from './CatalogSuggestedMetricsTable'
@@ -11,32 +13,64 @@ import { CatalogSuggestedMetricsTable } from './CatalogSuggestedMetricsTable'
 // pinned: autocapture reads the data-attr value to tell this list from the lists of catalog metrics
 const DATA_ATTR = 'data-catalog-metrics-layer-suggested'
 
-export function CatalogSuggestedMetrics(): JSX.Element | null {
-    const { latest, latestLoadFailed } = useValues(usageLogic)
-    const { visibleSuggestions } = useValues(catalogSuggestedMetricsLogic)
+function RefreshButton(): JSX.Element {
+    const { refreshStarted, refreshStartedLoading } = useValues(metricSuggestionsLogic)
+    const { refreshSuggestions } = useActions(metricSuggestionsLogic)
+    return (
+        <Button
+            variant="outline"
+            size="sm"
+            loading={refreshStartedLoading}
+            disabledReason={refreshStarted ? 'A refresh started. Reload the page later to see the new list.' : null}
+            tooltip="Look for suggestions in this project's recent queries now, before the next weekly run."
+            onClick={() => refreshSuggestions()}
+            data-attr="data-catalog-suggested-metrics-refresh"
+        >
+            <IconRefresh />
+            Refresh
+        </Button>
+    )
+}
 
-    // The list shows only when it has rows, so a team with no suggestions sees no trace of it: no skeleton
-    // while the scan loads and no notice when the scan or its load fails. The Usage tab reports a failed scan.
-    if (latestLoadFailed || visibleSuggestions.length === 0) {
+export function CatalogSuggestedMetrics(): JSX.Element | null {
+    const { listState, visibleEntries } = useValues(catalogSuggestedMetricsLogic)
+    const { loadSuggestions } = useActions(metricSuggestionsLogic)
+
+    if (listState === 'failed') {
+        return (
+            <ModelsOverviewErrorCallout
+                message="Suggested metrics could not be loaded."
+                onRetry={() => loadSuggestions()}
+                dataAttr="data-catalog-suggested-metrics-load-error"
+            />
+        )
+    }
+    if (listState !== 'shown' && listState !== 'empty') {
         return null
     }
 
     return (
         <CatalogMetricsLayer
             title="Suggested"
-            count={visibleSuggestions.length}
+            count={visibleEntries.length}
             description={
-                <div className="flex flex-wrap gap-x-1">
+                listState === 'shown' && (
                     <Text size="xs" variant="muted" render={<p className="m-0" />}>
                         These measures are computed often in queries and charts, but no metric defines them yet. Open
                         one to create a metric, so later queries and charts reuse its definition.
                     </Text>
-                    {latest && latest !== 'none' && <UsageScanWindow scan={latest} />}
-                </div>
+                )
             }
+            actions={<RefreshButton />}
             dataAttr={DATA_ATTR}
         >
-            <CatalogSuggestedMetricsTable />
+            {listState === 'empty' ? (
+                <Text size="sm" variant="muted" render={<p className="m-0" />}>
+                    No suggested metrics yet. A weekly run looks for measures that people in this project compute often.
+                </Text>
+            ) : (
+                <CatalogSuggestedMetricsTable />
+            )}
         </CatalogMetricsLayer>
     )
 }

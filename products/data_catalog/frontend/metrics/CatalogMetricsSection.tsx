@@ -13,7 +13,7 @@ import { dataQualityOverviewLogic } from 'products/data_quality/frontend/overvie
 import { QuillCatalogSetupBanner } from '../components/QuillCatalogSetupBanner'
 import { metricsIntroLogic } from '../metricsIntroLogic'
 import { metricsLogic } from '../metricsLogic'
-import { usageLogic } from '../usageLogic'
+import { metricSuggestionsLogic } from '../metricSuggestionsLogic'
 import { CatalogMetricsBulkBar } from './CatalogMetricsBulkBar'
 import { CatalogMetricsEmptyState } from './CatalogMetricsEmptyState'
 import { CatalogMetricsLayers } from './CatalogMetricsLayers'
@@ -77,8 +77,8 @@ function MetricsContent({ layered }: { layered: boolean }): JSX.Element {
 }
 
 function SuggestionsToolbar(): JSX.Element | null {
-    const { proposedRows } = useValues(usageLogic)
-    return proposedRows.length > 0 ? <CatalogMetricsToolbar /> : null
+    const { entries } = useValues(metricSuggestionsLogic)
+    return entries.length > 0 ? <CatalogMetricsToolbar /> : null
 }
 
 function MetricsNotice(): JSX.Element | null {

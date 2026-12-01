@@ -203,7 +203,8 @@ class TestUncoveredStepLeavesServedProjects(BaseTest):
             ("unreadable_compute_list", True, None, 7),
         ]
     )
-    @override_settings(DEBUG=False)
+    # Only cloud defines the compute flag, so the list is empty anywhere else.
+    @override_settings(DEBUG=False, CLOUD_DEPLOYMENT="US")
     def test_the_uncovered_step_runs_only_for_projects_that_proposed_metrics_leave_out(
         self, _name: str, approved: bool, listed: bool | None, rows: int
     ) -> None:

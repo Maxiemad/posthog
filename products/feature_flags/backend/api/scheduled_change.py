@@ -1,3 +1,4 @@
+import json
 from typing import Any
 
 from django.db import transaction
@@ -342,7 +343,8 @@ class ScheduledChangeSerializer(serializers.ModelSerializer):
         if feature_flag is None or "payload" not in validated_data:
             return super().update(instance, validated_data)
 
-        if validated_data["payload"] != instance.payload:
+        # Dict equality treats 2 and 2.0 as equal, but they name different properties ("2" and "2.0").
+        if json.dumps(validated_data["payload"], sort_keys=True) != json.dumps(instance.payload, sort_keys=True):
             reject_unreadable_scheduled_change(feature_flag, validated_data["payload"], self.context["request"].user)
 
         # Re-gate (which can mint a fresh CR) and bind it in one transaction, mirroring create(): if

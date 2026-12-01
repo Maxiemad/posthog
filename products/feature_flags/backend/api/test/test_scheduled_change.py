@@ -19,6 +19,7 @@ from posthog.models.organization import OrganizationMembership
 from products.access_control.backend.facade.contracts import PropertyAccessLevel
 from products.access_control.backend.models.access_control import AccessControl
 from products.approvals.backend.models import ApprovalPolicy, ChangeRequest, ChangeRequestState
+from products.event_definitions.backend.models import PropertyDefinition
 from products.feature_flags.backend.api.scheduled_change import ScheduledChangeSerializer
 from products.feature_flags.backend.api.test.feature_flag_write_test_helpers import (
     SALARY,
@@ -866,6 +867,33 @@ class TestScheduledChangeRestrictedProperties(APIBaseTest):
             assert response.json()["code"] == "restricted_property"
         stored_payloads = list(ScheduledChange.objects.filter(record_id=str(flag.id)).values_list("payload", flat=True))
         assert (self.RESTRICTED_PAYLOAD in stored_payloads) == (expected_status != status.HTTP_400_BAD_REQUEST)
+
+    def test_member_changes_a_number_key_to_a_restricted_property_name(self):
+        restrict_properties(self, [("2.0", PropertyDefinition.Type.PERSON, None)])
+        flag = FeatureFlag.objects.create(
+            team=self.team, created_by=self.user, key="scheduled-flag", filters={"groups": []}
+        )
+        scheduler = User.objects.create_and_join(self.organization, "scheduler@example.com", "password123")
+
+        def payload(key: float) -> dict:
+            condition = {"key": key, "type": "person", "value": "x", "operator": "exact"}
+            return {"operation": "add_release_condition", "value": {"groups": [{"properties": [condition]}]}}
+
+        schedule = ScheduledChange.objects.create(
+            team=self.team,
+            record_id=str(flag.id),
+            model_name="FeatureFlag",
+            payload=payload(2),
+            scheduled_at=timezone.now() + timedelta(days=1),
+            created_by=scheduler,
+        )
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/scheduled_changes/{schedule.id}/", {"payload": payload(2.0)}, format="json"
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["code"] == "restricted_property"
 
     @parameterized.expand(
         [

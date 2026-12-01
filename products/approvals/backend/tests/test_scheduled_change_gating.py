@@ -153,47 +153,6 @@ class TestScheduledChangeGating(APIBaseTest):
         cr.refresh_from_db()
         assert cr.state == ChangeRequestState.APPLIED
 
-    @parameterized.expand(
-        [
-            ("approved_one_time", True, False),
-            ("approved_recurring", True, True),
-            ("pending_one_time", False, False),
-        ]
-    )
-    def test_schedule_from_a_scheduler_who_left_is_not_applied(self, _mock_enabled, _name, approved, recurring):
-        from products.approvals.backend.scheduled_changes import gate_scheduled_change
-
-        self._enable_policy()
-        flag = self._disabled_flag()
-        scheduler = User.objects.create_and_join(self.organization, "scheduler@example.com", "password123")
-        payload = {"operation": "update_status", "value": True}
-        scheduled = ScheduledChange.objects.create(
-            team=self.team,
-            record_id=str(flag.id),
-            model_name="FeatureFlag",
-            payload=payload,
-            scheduled_at=timezone.now() - timedelta(seconds=30),
-            is_recurring=recurring,
-            recurrence_interval="daily" if recurring else None,
-            created_by=scheduler,
-            change_request=gate_scheduled_change(flag, payload, scheduler),
-        )
-        assert scheduled.change_request is not None
-        if approved:
-            ChangeRequestService(scheduled.change_request, self.user).approve()
-        self.organization.memberships.filter(user=scheduler).delete()
-        change_request_count = ChangeRequest.objects.count()
-
-        process_scheduled_changes()
-
-        flag.refresh_from_db()
-        assert flag.active is False
-        assert ChangeRequest.objects.count() == change_request_count
-        scheduled.refresh_from_db()
-        assert scheduled.executed_at is not None
-        scheduled.change_request.refresh_from_db()
-        assert scheduled.change_request.state == ChangeRequestState.EXPIRED
-
     def test_approved_condition_on_a_property_the_requester_can_no_longer_read_is_not_retried(self, _mock_enabled):
         self._update_policy()
         self.organization.available_product_features = [

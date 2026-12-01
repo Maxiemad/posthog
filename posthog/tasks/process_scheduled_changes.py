@@ -17,15 +17,9 @@ from prometheus_client import Counter
 from rest_framework.exceptions import ValidationError as DRFValidationError
 
 from posthog.exceptions_capture import capture_exception
-from posthog.models.team.team import DEPRECATED_ATTRS
-from posthog.query_creator_access import creator_access_revoked
 
 from products.approvals.backend.exceptions import ApplyFailed, ApprovalRequired, PreconditionFailed
-from products.approvals.backend.scheduled_changes import (
-    apply_gated_scheduled_change,
-    expire_bound_change_request,
-    regate_recurring_scheduled_change,
-)
+from products.approvals.backend.scheduled_changes import apply_gated_scheduled_change, regate_recurring_scheduled_change
 from products.feature_flags.backend.models.feature_flag import FeatureFlag
 from products.feature_flags.backend.models.scheduled_change import ScheduledChange
 
@@ -40,27 +34,12 @@ MAX_RETRY_ATTEMPTS = 5
 # Prevents runaway iteration if a schedule has been dormant for a long time.
 MAX_CATCHUP_ITERATIONS = 1000
 
-
-class SchedulerLostAccessError(Exception):
-    """The person who scheduled a change can no longer make it: they left, were deactivated, or lost edit access."""
-
-    def __init__(self) -> None:
-        super().__init__(
-            "The person who scheduled this change is no longer in the organization or can no longer edit the flag."
-        )
-
-
 # Prometheus metric for tracking missed scheduled executions
 SCHEDULED_CHANGE_MISSED_EXECUTIONS = Counter(
     "posthog_scheduled_change_missed_executions_total",
     "Number of scheduled change executions that were skipped due to delayed processing",
     ["interval"],
 )
-
-
-# The flag API returns cohort_does_not_exist for a release condition on a missing or deleted cohort.
-# It returns restricted_property when the person who scheduled the change cannot read a property the change uses.
-_PERMANENT_DRF_ERROR_CODES = frozenset({"cohort_does_not_exist", "restricted_property"})
 
 
 def _drf_error_codes(codes: object) -> Iterator[str]:
@@ -91,7 +70,6 @@ def is_unrecoverable_error(exception: Exception) -> bool:
     """
     # Exception types that indicate permanent failures
     unrecoverable_types = (
-        SchedulerLostAccessError,
         # apply_change_request marks the change request FAILED before raising these, so it never applies again.
         ApplyFailed,
         PreconditionFailed,
@@ -117,9 +95,8 @@ def is_unrecoverable_error(exception: Exception) -> bool:
     if any(indicator in error_message for indicator in permanent_error_indicators):
         return True
 
-    if isinstance(exception, DRFValidationError) and not _PERMANENT_DRF_ERROR_CODES.isdisjoint(
-        _drf_error_codes(exception.get_codes())
-    ):
+    # The flag API rejects a release condition on a missing or deleted cohort with this code.
+    if isinstance(exception, DRFValidationError) and "cohort_does_not_exist" in _drf_error_codes(exception.get_codes()):
         return True
 
     return isinstance(exception, unrecoverable_types)
@@ -203,9 +180,6 @@ def compute_next_run_cron(cron_expr: str, current: datetime, tz: tzinfo = UTC) -
 
 
 def process_scheduled_changes() -> None:
-    # The facade imports API modules that import this task module, so importing it at module level is a cycle.
-    from products.feature_flags.backend.facade.api import user_can_edit_flag
-
     try:
         with transaction.atomic():
             scheduled_changes = (
@@ -216,8 +190,7 @@ def process_scheduled_changes() -> None:
                 # No select_related("change_request"): apply_gated_scheduled_change always re-fetches
                 # the bound CR under select_for_update (the prefetched copy can be stale), and the
                 # rest of the loop only reads change_request_id — a local column needing no join.
-                .select_related("created_by", "team")
-                .defer(*(f"team__{attr}" for attr in DEPRECATED_ATTRS))
+                .select_related("created_by")
                 .filter(
                     executed_at__isnull=True,
                     scheduled_at__lte=timezone.now(),
@@ -253,17 +226,6 @@ def process_scheduled_changes() -> None:
                     except ObjectDoesNotExist:
                         orphaned_target = True
                         raise
-
-                    # A schedule applies with the access and approvals of the person who scheduled it.
-                    # Without that person, the approval gate would act as the flag's creator.
-                    scheduler = scheduled_change.created_by
-                    if creator_access_revoked(scheduler, scheduled_change.team) or not user_can_edit_flag(
-                        instance, team=scheduled_change.team, user=scheduler
-                    ):
-                        expire_bound_change_request(
-                            scheduled_change, "Expired change request for a schedule whose scheduler lost access"
-                        )
-                        raise SchedulerLostAccessError()
 
                     # Approval-aware dispatch: a scheduled change whose payload flips a policy-gated
                     # field carries a bound ChangeRequest created at scheduling time. We only apply
@@ -456,12 +418,6 @@ def process_scheduled_changes() -> None:
                             team_id=scheduled_change.team_id,
                             error=str(e),
                             error_type=e.__class__.__name__,
-                        )
-                    elif isinstance(e, SchedulerLostAccessError):
-                        logger.info(
-                            "Scheduled change skipped: the person who scheduled it lost access",
-                            scheduled_change_id=scheduled_change.id,
-                            team_id=scheduled_change.team_id,
                         )
                     else:
                         capture_exception(e)

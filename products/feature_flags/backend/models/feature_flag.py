@@ -579,15 +579,10 @@ class FeatureFlag(Taggable, FileSystemSyncMixin, ModelActivityMixin, RootTeamMix
         if scheduled_change_id is not None:
             self._scheduled_change_context = {"scheduled_change_id": scheduled_change_id}
 
-        if user is None:
-            # The change applies with the access of the person who scheduled it. A fallback to the flag's creator
-            # or to a system write would apply it with access that nobody checked it against.
-            raise ValueError("The person who scheduled this change no longer exists, so it can't be applied.")
-
         http_request = HttpRequest()
         # We kind of cheat here set the request user to the user who created the scheduled change
         # It's not the correct type, but it matches enough to get the job done
-        http_request.user = user  # type: ignore
+        http_request.user = user or self.created_by  # type: ignore
         http_request.method = "PATCH"  # This is a partial update, not a new creation
 
         # Apply-time-only validation for variant changes, before shaping the payload. The gate skips
@@ -621,7 +616,16 @@ class FeatureFlag(Taggable, FileSystemSyncMixin, ModelActivityMixin, RootTeamMix
         if serializer_data is None:
             raise Exception(f"Unrecognized operation: {payload['operation']}")
 
-        update_flag(self, serializer_data, team=self.team, user=http_request.user, request=http_request)
+        from products.feature_flags.backend.api.feature_flag import SCHEDULED_FLAG_CHANGE_APPLY
+
+        update_flag(
+            self,
+            serializer_data,
+            team=self.team,
+            user=http_request.user,
+            request=http_request,
+            serializer_context={SCHEDULED_FLAG_CHANGE_APPLY: True},
+        )
 
     @property
     def uses_cohorts(self) -> bool:

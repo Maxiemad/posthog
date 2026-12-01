@@ -35,9 +35,11 @@ function notifyFlagIfNeeded(flag: string, flagState: string | boolean | undefine
     }
     lastCheckedResponseByFlag[flag] = response
 
-    // posthog-js returns no result for a flag it doesn't know, which must not match an app value of false.
+    // posthog-js leaves false flags out of the variants it hands the app, so an app value of undefined matches false.
+    // posthog-js returns no result for a flag it doesn't know, which matches only an app value of undefined.
     const sdkResult = posthog.getFeatureFlagResult(flag, { send_event: false })
-    if ((sdkResult?.variant ?? sdkResult?.enabled) === flagState) {
+    const matchesSdk = sdkResult ? (sdkResult.variant ?? sdkResult.enabled) === response : flagState === undefined
+    if (matchesSdk) {
         // This read makes posthog-js send `$feature_flag_called` with the flag details.
         posthog.getFeatureFlagResult(flag)
         return

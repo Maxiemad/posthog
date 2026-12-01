@@ -89,6 +89,26 @@ describe('featureFlagLogic', () => {
             expect(posthog.capture).not.toHaveBeenCalledWith('$feature_flag_called', expect.anything())
         })
 
+        it('leaves a flag that posthog-js evaluates as false to posthog-js', () => {
+            const flag = 'flag-called-disabled' as FeatureFlagKey
+            jest.mocked(posthog.getFeatureFlagResult).mockReturnValue({
+                key: flag,
+                enabled: false,
+                variant: undefined,
+                payload: undefined,
+            })
+            initKeaTests()
+            const logic = featureFlagLogic()
+            logic.mount()
+            // posthog-js leaves false flags out of the variants it passes to onFeatureFlags.
+            logic.actions.setFeatureFlags([], {})
+
+            expect(logic.values.featureFlags[flag]).toBeUndefined()
+
+            expect(posthog.getFeatureFlagResult).toHaveBeenLastCalledWith(flag)
+            expect(posthog.capture).not.toHaveBeenCalledWith('$feature_flag_called', expect.anything())
+        })
+
         it('reports an app value of false for a flag posthog-js does not know', () => {
             const flag = 'flag-called-unknown-to-posthog-js' as FeatureFlagKey
             jest.mocked(posthog.getFeatureFlagResult).mockReturnValue(undefined)

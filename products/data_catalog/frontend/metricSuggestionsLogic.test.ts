@@ -89,6 +89,13 @@ describe('metricSuggestionsLogic', () => {
             'already_running',
         ],
         [
+            'a run started less than an hour ago',
+            [429, {}],
+            'error',
+            'A refresh of suggested metrics started less than an hour ago for this project. Try again later.',
+            'too_soon',
+        ],
+        [
             'the rollout list is unreadable',
             [503, {}],
             'error',
@@ -114,10 +121,14 @@ describe('metricSuggestionsLogic', () => {
         expect(capture).toHaveBeenCalledWith(REFRESHED_EVENT, { outcome })
     })
 
+    const [revenue, trials] = SUGGESTIONS.results
+    const [gross, net] = revenue.variants
+
     it.each([
         [
             'a variant of an entry with two variants',
             'revenue-net',
+            [{ ...revenue, variants: [gross] }, trials],
             [
                 ['purchaseRevenue', ['revenue-gross']],
                 ['trialStarts', ['trials']],
@@ -127,21 +138,45 @@ describe('metricSuggestionsLogic', () => {
         [
             'the only variant of an entry',
             'trials',
+            [revenue],
             [['purchaseRevenue', ['revenue-gross', 'revenue-net']]],
             { variants: 1, variant_index: 0 },
         ],
-    ])('dismisses %s and keeps the rest of the list', async (_, suggestionId, expected, properties) => {
-        useMocks({ post: { [`${LIST_URL}:id/dismiss/`]: [204] } })
-        metricSuggestionsLogic.mount()
-        await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
+        [
+            // The remaining variant ranks below the other entry, so the server lists that entry first.
+            'the leading variant of an entry',
+            'revenue-gross',
+            [trials, { ...revenue, variants: [net] }],
+            [
+                ['trialStarts', ['trials']],
+                ['purchaseRevenue', ['revenue-net']],
+            ],
+            { variants: 2, variant_index: 0 },
+        ],
+    ])(
+        'dismisses %s and shows the list in the server order',
+        async (_, suggestionId, afterDismiss, expected, properties) => {
+            let listed = SUGGESTIONS
+            useMocks({
+                get: { [LIST_URL]: () => [200, listed] },
+                post: {
+                    [`${LIST_URL}:id/dismiss/`]: () => {
+                        listed = { ...SUGGESTIONS, results: afterDismiss }
+                        return [204]
+                    },
+                },
+            })
+            metricSuggestionsLogic.mount()
+            await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
 
-        metricSuggestionsLogic.actions.dismissSuggestion(suggestionId)
-        await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
+            metricSuggestionsLogic.actions.dismissSuggestion(suggestionId)
+            await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
 
-        expect(entryIds()).toEqual(expected)
-        expect(capture).toHaveBeenCalledWith(DISMISSED_EVENT, properties)
-        expect(metricSuggestionsLogic.values.dismissingId).toBeNull()
-    })
+            expect(entryIds()).toEqual(expected)
+            expect(capture).toHaveBeenCalledWith(DISMISSED_EVENT, properties)
+            expect(metricSuggestionsLogic.values.dismissingId).toBeNull()
+        }
+    )
 
     it('loads the list again when the suggestion left it before the dismiss', async () => {
         let listed = SUGGESTIONS

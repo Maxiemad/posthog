@@ -16,7 +16,7 @@ import type { MetricSuggestionEntryApi, MetricSuggestionListApi } from './genera
 const SUGGESTED_METRICS_REFRESHED_EVENT = 'data catalog suggested metrics refreshed'
 const SUGGESTED_METRIC_DISMISSED_EVENT = 'data catalog suggested metric dismissed'
 
-type RefreshOutcome = 'started' | 'not_allowed' | 'already_running' | 'unavailable' | 'failed'
+type RefreshOutcome = 'started' | 'not_allowed' | 'already_running' | 'too_soon' | 'unavailable' | 'failed'
 
 interface RefreshFailure {
     outcome: RefreshOutcome
@@ -27,6 +27,10 @@ interface RefreshFailure {
 const REFRESH_FAILURES: Record<number, RefreshFailure> = {
     403: { outcome: 'not_allowed', message: "You can't refresh suggested metrics for this project." },
     409: { outcome: 'already_running', message: 'Suggested metrics are already refreshing for this project.' },
+    429: {
+        outcome: 'too_soon',
+        message: 'A refresh of suggested metrics started less than an hour ago for this project. Try again later.',
+    },
     503: { outcome: 'unavailable', message: "Suggested metrics can't refresh right now. Try again in a few minutes." },
 }
 const UNKNOWN_REFRESH_FAILURE: RefreshFailure = {
@@ -185,6 +189,10 @@ export const metricSuggestionsLogic = kea<metricSuggestionsLogicType>([
         ],
     }),
     listeners(({ actions }) => ({
+        dismissSuggestionSuccess: () => {
+            // The server ranks each entry by its best remaining variant, so the list loads again after a dismiss.
+            actions.loadSuggestions()
+        },
         refreshSuggestionsSuccess: () => {
             lemonToast.success('Suggested metrics are refreshing. Reload the page later to see the new list.')
             posthog.capture(SUGGESTED_METRICS_REFRESHED_EVENT, { outcome: 'started' satisfies RefreshOutcome })

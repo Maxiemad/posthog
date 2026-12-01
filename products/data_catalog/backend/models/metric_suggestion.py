@@ -1,4 +1,5 @@
 from django.db import models
+from django.db.models import Q
 from django.db.models.functions import Now
 
 from posthog.models.scoping.root_mixin import TeamScopedRootMixin
@@ -66,6 +67,10 @@ class MetricSuggestion(TeamScopedRootMixin, UUIDModel):
     class Meta:
         constraints = [
             models.UniqueConstraint(fields=["team", "fingerprint_digest"], name="dc_metric_suggestion_measure"),
+        ]
+        indexes = [
+            # The weekly cleanup finds the expired rows of every team, so the team-led index cannot serve it.
+            models.Index(fields=["renewed_at"], condition=Q(dismissed=False), name="dc_metric_sugg_expiry_idx"),
         ]
 
     def __str__(self) -> str:

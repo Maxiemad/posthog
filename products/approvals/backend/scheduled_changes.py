@@ -271,6 +271,21 @@ def _expire_change_request(change_request: ChangeRequest, scheduled_change: "Sch
     transaction.on_commit(_notify)
 
 
+def expire_bound_change_request(scheduled_change: "ScheduledChange", reason: str) -> None:
+    """Expire the pending or approved change request bound to a schedule that will never fire.
+
+    A live request blocks the same gated change on the flag as a duplicate until it expires.
+    Must be called inside the sweep's ``transaction.atomic()``, like ``apply_gated_scheduled_change``.
+    """
+    if scheduled_change.change_request_id is None:
+        return
+    change_request = ChangeRequest.objects.select_for_update().get(
+        pk=scheduled_change.change_request_id, team_id=scheduled_change.team_id
+    )
+    if change_request.state in (ChangeRequestState.PENDING, ChangeRequestState.APPROVED):
+        _expire_change_request(change_request, scheduled_change, reason)
+
+
 def apply_gated_scheduled_change(scheduled_change: "ScheduledChange", flag: "FeatureFlag") -> bool:
     """Decide what to do with a gated scheduled change at fire time.
 

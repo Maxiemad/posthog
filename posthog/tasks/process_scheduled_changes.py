@@ -21,7 +21,11 @@ from posthog.models.team.team import DEPRECATED_ATTRS
 from posthog.query_creator_access import CreatorLeftOrganizationError, creator_access_revoked
 
 from products.approvals.backend.exceptions import ApprovalRequired
-from products.approvals.backend.scheduled_changes import apply_gated_scheduled_change, regate_recurring_scheduled_change
+from products.approvals.backend.scheduled_changes import (
+    apply_gated_scheduled_change,
+    expire_bound_change_request,
+    regate_recurring_scheduled_change,
+)
 from products.feature_flags.backend.models.feature_flag import FeatureFlag
 from products.feature_flags.backend.models.scheduled_change import ScheduledChange
 
@@ -237,6 +241,9 @@ def process_scheduled_changes() -> None:
                     # A schedule applies with the access and approvals of the person who scheduled it.
                     # Without that person, the approval gate would act as the flag's creator.
                     if creator_access_revoked(scheduled_change.created_by, scheduled_change.team):
+                        expire_bound_change_request(
+                            scheduled_change, "Expired change request for a schedule whose scheduler is gone"
+                        )
                         raise CreatorLeftOrganizationError()
 
                     # Approval-aware dispatch: a scheduled change whose payload flips a policy-gated

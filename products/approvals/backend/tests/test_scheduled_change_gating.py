@@ -146,8 +146,14 @@ class TestScheduledChangeGating(APIBaseTest):
         cr.refresh_from_db()
         assert cr.state == ChangeRequestState.APPLIED
 
-    @parameterized.expand([("one_time", False), ("recurring", True)])
-    def test_approved_schedule_from_a_scheduler_who_left_is_not_applied(self, _mock_enabled, _name, recurring):
+    @parameterized.expand(
+        [
+            ("approved_one_time", True, False),
+            ("approved_recurring", True, True),
+            ("pending_one_time", False, False),
+        ]
+    )
+    def test_schedule_from_a_scheduler_who_left_is_not_applied(self, _mock_enabled, _name, approved, recurring):
         from products.approvals.backend.scheduled_changes import gate_scheduled_change
 
         self._enable_policy()
@@ -166,7 +172,8 @@ class TestScheduledChangeGating(APIBaseTest):
             change_request=gate_scheduled_change(flag, payload, scheduler),
         )
         assert scheduled.change_request is not None
-        ChangeRequestService(scheduled.change_request, self.user).approve()
+        if approved:
+            ChangeRequestService(scheduled.change_request, self.user).approve()
         self.organization.memberships.filter(user=scheduler).delete()
         change_request_count = ChangeRequest.objects.count()
 
@@ -177,6 +184,8 @@ class TestScheduledChangeGating(APIBaseTest):
         assert ChangeRequest.objects.count() == change_request_count
         scheduled.refresh_from_db()
         assert scheduled.executed_at is not None
+        scheduled.change_request.refresh_from_db()
+        assert scheduled.change_request.state == ChangeRequestState.EXPIRED
 
     def test_pending_cr_past_window_is_expired_and_change_skipped(self, _mock_enabled):
         self._enable_policy()

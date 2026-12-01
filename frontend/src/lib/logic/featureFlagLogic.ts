@@ -24,20 +24,24 @@ export function areClientFeatureFlagsHonored(preflight: Pick<PreflightStatus, 'c
 export const FEATURE_PREVIEW_SELF_HOSTED_DISABLED_REASON =
     'This toggle has no effect on self-hosted instances. Feature previews here are controlled by the PERSISTED_FEATURE_FLAGS environment variable.'
 
-const lastReportedResponseByFlag: Record<string, string | boolean> = {}
+// posthog-js dedups the reads it reports. This guard keeps the proxy from calling posthog-js on every read.
+// It resets on every flag load, because a load can bring experiment metadata that makes posthog-js report the same value again.
+let lastSdkReadResponseByFlag: Record<string, string | boolean> = {}
+const lastHandBuiltResponseByFlag: Record<string, string | boolean> = {}
 function notifyFlagIfNeeded(flag: string, flagState: string | boolean | undefined): void {
     const response = flagState ?? false
-    if (lastReportedResponseByFlag[flag] === response) {
+    if (lastSdkReadResponseByFlag[flag] === response || lastHandBuiltResponseByFlag[flag] === response) {
         return
     }
-    lastReportedResponseByFlag[flag] = response
 
     const sdkResult = posthog.getFeatureFlagResult(flag, { send_event: false })
     if ((sdkResult?.variant ?? sdkResult?.enabled ?? false) === response) {
+        lastSdkReadResponseByFlag[flag] = response
         // This read makes posthog-js send `$feature_flag_called` with the flag details.
         posthog.getFeatureFlagResult(flag)
         return
     }
+    lastHandBuiltResponseByFlag[flag] = response
     // The app's value differs from the value posthog-js holds, as for a locally overridden or server-persisted flag.
     // posthog-js would report its own value, so the app sends this event itself.
     // The event leaves out the reason, because the reason explains posthog-js's evaluation and not the app's value.
@@ -74,6 +78,7 @@ export function revokePostHogAIAccess(): void {
 let cachedFlagsProxy: FeatureFlagsSet | null = null
 
 function spyOnFeatureFlags(featureFlags: FeatureFlagsSet): FeatureFlagsSet {
+    lastSdkReadResponseByFlag = {}
     const appContext = getAppContext()
     const persistedFlags = getPersistedFeatureFlags(appContext)
     const availableFlags =

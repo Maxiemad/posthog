@@ -77,8 +77,15 @@ describe('featureFlagLogic', () => {
             logic.actions.setFeatureFlags([flag], { [flag]: 'test' })
 
             expect(logic.values.featureFlags[flag]).toBe('test')
+            expect(logic.values.featureFlags[flag]).toBe('test')
+            // A second flag load can carry experiment metadata for the same value.
+            logic.actions.setFeatureFlags([flag], { [flag]: 'test' })
+            expect(logic.values.featureFlags[flag]).toBe('test')
 
-            expect(posthog.getFeatureFlagResult).toHaveBeenLastCalledWith(flag)
+            const reportingReads = jest
+                .mocked(posthog.getFeatureFlagResult)
+                .mock.calls.filter((args) => args.length === 1)
+            expect(reportingReads).toEqual([[flag], [flag]])
             expect(posthog.capture).not.toHaveBeenCalledWith('$feature_flag_called', expect.anything())
         })
 

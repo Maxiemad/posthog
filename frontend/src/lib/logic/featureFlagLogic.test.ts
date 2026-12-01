@@ -104,8 +104,12 @@ describe('featureFlagLogic', () => {
             logic.actions.setFeatureFlags([flag], { [flag]: true })
 
             expect(logic.values.featureFlags[flag]).toBe(false)
+            expect(logic.values.featureFlags[flag]).toBe(false)
 
             expect(posthog.getFeatureFlagResult).not.toHaveBeenCalledWith(flag)
+            expect(
+                jest.mocked(posthog.capture).mock.calls.filter(([event]) => event === '$feature_flag_called')
+            ).toHaveLength(1)
             expect(posthog.capture).toHaveBeenCalledWith('$feature_flag_called', {
                 $feature_flag: flag,
                 $feature_flag_response: false,

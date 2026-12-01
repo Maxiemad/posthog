@@ -24,16 +24,17 @@ export function areClientFeatureFlagsHonored(preflight: Pick<PreflightStatus, 'c
 export const FEATURE_PREVIEW_SELF_HOSTED_DISABLED_REASON =
     'This toggle has no effect on self-hosted instances. Feature previews here are controlled by the PERSISTED_FEATURE_FLAGS environment variable.'
 
-const reportedFlagResponses: Record<string, string | boolean> = {}
+const lastReportedResponseByFlag: Record<string, string | boolean> = {}
 function notifyFlagIfNeeded(flag: string, flagState: string | boolean | undefined): void {
     const response = flagState ?? false
-    if (reportedFlagResponses[flag] === response) {
+    if (lastReportedResponseByFlag[flag] === response) {
         return
     }
-    reportedFlagResponses[flag] = response
+    lastReportedResponseByFlag[flag] = response
 
     const sdkResult = posthog.getFeatureFlagResult(flag, { send_event: false })
     if ((sdkResult?.variant ?? sdkResult?.enabled ?? false) === response) {
+        // This read makes posthog-js send `$feature_flag_called` with the flag details.
         posthog.getFeatureFlagResult(flag)
         return
     }

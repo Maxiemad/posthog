@@ -12,6 +12,7 @@ import { userEvent } from 'storybook/test'
 
 import { mockScoutConfigs } from '../../../__mocks__/scoutConfigs'
 import { ScoutConfigForm } from './ScoutConfigControls'
+import { SCOUT_TOOL_CATALOGUE } from './scoutToolFixtures'
 
 // The settings form a scout's gear opens. Use this to check that every row reads as the same kind of
 // row, and that the mode, schedule, and network controls line up down the right edge.
@@ -161,6 +162,31 @@ export const MessageRoutes: Story = {
     ),
     play: async ({ canvasElement }) => {
         const header = await within(canvasElement).findByText('Messages')
+        await userEvent.click(header)
+    },
+}
+
+// A scout with a chosen tool list, opened. The collapsed header counts the tools, and the open
+// section shows the mode choice and the button that reopens the picker.
+export const ToolList: Story = {
+    decorators: [
+        mswDecorator({
+            get: {
+                '/api/projects/:team_id/signals/scout/configs/tool_catalogue/': () => [200, SCOUT_TOOL_CATALOGUE],
+            },
+        }),
+    ],
+    parameters: {
+        featureFlags: { [FEATURE_FLAGS.PRODUCT_AUTONOMY]: true, [FEATURE_FLAGS.SCOUTS_TOOL_ACCESS]: true },
+        testOptions: { snapshotBrowsers: [] },
+    },
+    render: () => (
+        <EditableConfigForm
+            initialConfig={{ ...mockScoutConfigs[0], allowed_mcp_tools: ['dashboard-get', 'insight-get'] }}
+        />
+    ),
+    play: async ({ canvasElement }) => {
+        const header = await within(canvasElement).findByText('Tools')
         await userEvent.click(header)
     },
 }

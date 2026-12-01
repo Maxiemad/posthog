@@ -24,15 +24,30 @@ export function areClientFeatureFlagsHonored(preflight: Pick<PreflightStatus, 'c
 export const FEATURE_PREVIEW_SELF_HOSTED_DISABLED_REASON =
     'This toggle has no effect on self-hosted instances. Feature previews here are controlled by the PERSISTED_FEATURE_FLAGS environment variable.'
 
-const eventsNotified: Record<string, boolean> = {}
+const reportedFlagResponses: Record<string, string> = {}
 function notifyFlagIfNeeded(flag: string, flagState: string | boolean | undefined): void {
-    if (!eventsNotified[flag]) {
-        posthog.capture('$feature_flag_called', {
-            $feature_flag: flag,
-            $feature_flag_response: flagState === undefined ? false : flagState,
-        })
-        eventsNotified[flag] = true
+    const response = flagState ?? false
+    if (reportedFlagResponses[flag] === String(response)) {
+        return
     }
+    reportedFlagResponses[flag] = String(response)
+
+    const sdkResult = posthog.getFeatureFlagResult(flag, { send_event: false })
+    if ((sdkResult?.variant ?? sdkResult?.enabled ?? false) === response) {
+        posthog.getFeatureFlagResult(flag)
+        return
+    }
+    // The app's value differs from posthog-js's, for example a locally overridden or server-persisted flag, so
+    // posthog-js would report the wrong value.
+    // The reason is left out because it explains posthog-js's evaluation, not the overridden value.
+    const metadata = posthog.featureFlags?.getFeatureFlagDetails(flag)?.metadata
+    posthog.capture('$feature_flag_called', {
+        $feature_flag: flag,
+        $feature_flag_response: response,
+        $feature_flag_id: metadata?.id,
+        $feature_flag_version: metadata?.version,
+        $feature_flag_has_experiment: metadata?.has_experiment,
+    })
 }
 
 export function getPersistedFeatureFlags(appContext: AppContext | undefined = getAppContext()): FeatureFlagsSet {

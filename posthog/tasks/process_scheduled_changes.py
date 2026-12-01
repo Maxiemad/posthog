@@ -18,7 +18,7 @@ from rest_framework.exceptions import ValidationError as DRFValidationError
 
 from posthog.exceptions_capture import capture_exception
 from posthog.models.team.team import DEPRECATED_ATTRS
-from posthog.query_creator_access import CreatorLeftOrganizationError, creator_access_revoked
+from posthog.query_creator_access import creator_access_revoked
 
 from products.approvals.backend.exceptions import ApplyFailed, ApprovalRequired, PreconditionFailed
 from products.approvals.backend.scheduled_changes import (
@@ -39,6 +39,16 @@ MAX_RETRY_ATTEMPTS = 5
 # Cap for the catch-up loop when skipping missed recurring executions.
 # Prevents runaway iteration if a schedule has been dormant for a long time.
 MAX_CATCHUP_ITERATIONS = 1000
+
+
+class SchedulerLostAccessError(Exception):
+    """The person who scheduled a change can no longer make it: they left, were deactivated, or lost edit access."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The person who scheduled this change is no longer in the organization or can no longer edit the flag."
+        )
+
 
 # Prometheus metric for tracking missed scheduled executions
 SCHEDULED_CHANGE_MISSED_EXECUTIONS = Counter(
@@ -81,7 +91,7 @@ def is_unrecoverable_error(exception: Exception) -> bool:
     """
     # Exception types that indicate permanent failures
     unrecoverable_types = (
-        CreatorLeftOrganizationError,
+        SchedulerLostAccessError,
         # apply_change_request marks the change request FAILED before raising these, so it never applies again.
         ApplyFailed,
         PreconditionFailed,
@@ -193,6 +203,9 @@ def compute_next_run_cron(cron_expr: str, current: datetime, tz: tzinfo = UTC) -
 
 
 def process_scheduled_changes() -> None:
+    # The facade imports API modules that import this task module, so importing it at module level is a cycle.
+    from products.feature_flags.backend.facade.api import user_can_edit_flag
+
     try:
         with transaction.atomic():
             scheduled_changes = (
@@ -243,11 +256,14 @@ def process_scheduled_changes() -> None:
 
                     # A schedule applies with the access and approvals of the person who scheduled it.
                     # Without that person, the approval gate would act as the flag's creator.
-                    if creator_access_revoked(scheduled_change.created_by, scheduled_change.team):
+                    scheduler = scheduled_change.created_by
+                    if creator_access_revoked(scheduler, scheduled_change.team) or not user_can_edit_flag(
+                        instance, team=scheduled_change.team, user=scheduler
+                    ):
                         expire_bound_change_request(
-                            scheduled_change, "Expired change request for a schedule whose scheduler is gone"
+                            scheduled_change, "Expired change request for a schedule whose scheduler lost access"
                         )
-                        raise CreatorLeftOrganizationError()
+                        raise SchedulerLostAccessError()
 
                     # Approval-aware dispatch: a scheduled change whose payload flips a policy-gated
                     # field carries a bound ChangeRequest created at scheduling time. We only apply
@@ -441,9 +457,9 @@ def process_scheduled_changes() -> None:
                             error=str(e),
                             error_type=e.__class__.__name__,
                         )
-                    elif isinstance(e, CreatorLeftOrganizationError):
+                    elif isinstance(e, SchedulerLostAccessError):
                         logger.info(
-                            "Scheduled change skipped: the person who scheduled it is no longer in the organization",
+                            "Scheduled change skipped: the person who scheduled it lost access",
                             scheduled_change_id=scheduled_change.id,
                             team_id=scheduled_change.team_id,
                         )

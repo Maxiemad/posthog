@@ -18,11 +18,13 @@ from django.test import SimpleTestCase
 
 from parameterized import parameterized
 
+from posthog.constants import AvailableFeature
 from posthog.models import Organization, User
 from posthog.models.activity_logging.activity_log import ActivityLog
 from posthog.models.team import Team
 from posthog.tasks.process_scheduled_changes import process_scheduled_changes, resolve_schedule_timezone
 
+from products.access_control.backend.facade.testing import create_access_control
 from products.cohorts.backend.models.cohort import Cohort
 from products.feature_flags.backend.api.test.feature_flag_write_test_helpers import (
     SALARY,
@@ -599,7 +601,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         self.assertEqual(failure_data["retry_count"], 1)
         self.assertEqual(failure_data["error_classification"], "recoverable")
 
-    @parameterized.expand([("left_organization",), ("deleted",), ("deactivated",)])
+    @parameterized.expand([("left_organization",), ("deleted",), ("deactivated",), ("lost_edit_access",)])
     def test_change_from_a_scheduler_who_is_gone_is_refused_for_good(self, how_gone: str) -> None:
         feature_flag = FeatureFlag.objects.create(
             key="flag-from-gone-scheduler", active=False, team=self.team, created_by=self.user
@@ -617,6 +619,18 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
             self.organization.memberships.filter(user=scheduler).delete()
         elif how_gone == "deleted":
             scheduler.delete()
+        elif how_gone == "lost_edit_access":
+            self.organization.available_product_features = [
+                {"key": AvailableFeature.ACCESS_CONTROL, "name": AvailableFeature.ACCESS_CONTROL}
+            ]
+            self.organization.save()
+            create_access_control(
+                team_id=self.team.pk,
+                resource="feature_flag",
+                resource_id=str(feature_flag.id),
+                access_level="viewer",
+                organization_member_id=self.organization.memberships.get(user=scheduler).id,
+            )
         else:
             scheduler.is_active = False
             scheduler.save()
@@ -629,7 +643,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         scheduled_change.refresh_from_db()
         self.assertIsNotNone(scheduled_change.executed_at)
         failure = json.loads(cast(str, scheduled_change.failure_reason))
-        self.assertIn("no longer in the organization", failure["error"])
+        self.assertIn("can no longer edit the flag", failure["error"])
         self.assertFalse(failure["will_retry"])
         mock_capture.assert_not_called()
 

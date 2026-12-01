@@ -178,6 +178,19 @@ describe('metricSuggestionsLogic', () => {
         }
     )
 
+    it('retries a failed first load of the list one time', async () => {
+        let calls = 0
+        useMocks({ get: { [LIST_URL]: () => (++calls === 1 ? [500, {}] : [200, SUGGESTIONS]) } })
+        metricSuggestionsLogic.mount()
+        await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
+
+        expect(entryIds()).toEqual([
+            ['purchaseRevenue', ['revenue-gross', 'revenue-net']],
+            ['trialStarts', ['trials']],
+        ])
+        expect(metricSuggestionsLogic.values.suggestionsLoadFailed).toBe(false)
+    })
+
     it('loads the list again when the suggestion left it before the dismiss', async () => {
         let listed = SUGGESTIONS
         useMocks({

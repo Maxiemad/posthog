@@ -188,7 +188,14 @@ export const metricSuggestionsLogic = kea<metricSuggestionsLogicType>([
             (suggestions: MetricSuggestionListApi | null): MetricSuggestionEntryApi[] => suggestions?.results ?? [],
         ],
     }),
-    listeners(({ actions }) => ({
+    listeners(({ actions, cache }) => ({
+        loadSuggestionsFailure: () => {
+            // Without the usage flag, a failed first load also hides the retry, so the logic tries once more.
+            if (!cache.retriedLoad) {
+                cache.retriedLoad = true
+                actions.loadSuggestions()
+            }
+        },
         dismissSuggestionSuccess: () => {
             // The server ranks each entry by its best remaining variant, so the list loads again after a dismiss.
             actions.loadSuggestions()

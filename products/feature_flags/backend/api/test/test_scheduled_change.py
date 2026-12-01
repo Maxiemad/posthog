@@ -900,7 +900,7 @@ class TestScheduledChangeRestrictedProperties(APIBaseTest):
             (
                 "keeps_the_stored_conditions",
                 {"operation": "update_variants", "value": {"variants": [], "payloads": {}}},
-                status.HTTP_201_CREATED,
+                status.HTTP_400_BAD_REQUEST,
             ),
             (
                 "adds_a_condition_next_to_them",

@@ -2886,20 +2886,31 @@ class FeatureFlagSerializer(
         *,
         stored_key: str | None,
         candidate_key: str | None,
+        allow_unchanged: bool = True,
     ) -> None:
         """Refuse targeting that uses a person or group property the requesting member cannot read.
 
         A member who can't read a property could otherwise learn its values from whether the flag
-        matches a person. That member can still save a flag that already targets such a property
-        when its targeting is unchanged, so edits to its name or payloads keep working. The member
-        can also save a change that removes every such property. Any other targeting change fails,
-        because new conditions around a stored restricted condition can make the flag's answer for
-        one person depend on that property alone.
+        matches a person. A flag that already targets such a property can still be saved by that
+        member when its targeting is unchanged, so edits to its name or payloads keep working, or
+        when the change removes every such property. Any other targeting change is refused,
+        because changing the conditions around a stored restricted condition can make the flag's
+        answer for one person depend on that property alone. Pass ``allow_unchanged=False`` for a
+        write that lands later, because the flag's targeting can change before it does.
         """
         if not self._property_restrictions_apply():
             return
-        candidate = _filters_after_write(filters, stored)
-        if not any(_targeting_property_filters(candidate, candidate_key)) or _same_targeting(candidate, stored):
+        if detect_config_format(filters).kind == "v2" or detect_config_format(stored).kind == "v2":
+            candidate = filters or stored
+            try:
+                candidate = config_writes.resolve_identity(candidate, stored=stored)
+            except ConfigValidationError:
+                pass
+        else:
+            candidate = {**stored, **filters}
+        if not any(_targeting_property_filters(candidate, candidate_key)) or (
+            allow_unchanged and _same_targeting(candidate, stored)
+        ):
             return
 
         candidate_keys = self._unreadable_keys(candidate, candidate_key)
@@ -3893,6 +3904,8 @@ def reject_unreadable_scheduled_change(flag: FeatureFlag, payload: Any, user: Us
     """Refuse a scheduled change to ``flag`` whose release conditions use a property ``user`` cannot read.
 
     Call it when the change is saved. The schedule applies as saved when it fires, without checking again.
+    A payload that leaves restricted targeting unchanged is still refused, because it fires against whatever
+    targeting the flag has by then.
     A payload too malformed to apply is left to the applier.
     """
     if not isinstance(payload, dict):
@@ -3917,6 +3930,7 @@ def reject_unreadable_scheduled_change(flag: FeatureFlag, payload: Any, user: Us
         flag._v1_filters(),
         stored_key=flag.key,
         candidate_key=flag.key,
+        allow_unchanged=False,
     )
 
 

@@ -812,6 +812,7 @@ class TestScheduledChangeRestrictedProperties(APIBaseTest):
             ("replace_payload_without_access", "replace_payload", None, status.HTTP_400_BAD_REQUEST),
             ("replace_payload_with_access", "replace_payload", PropertyAccessLevel.READ, status.HTTP_200_OK),
             ("retime_without_access", "retime", None, status.HTTP_200_OK),
+            ("retime_echoing_payload_without_access", "retime_echoing_payload", None, status.HTTP_200_OK),
         ]
     )
     def test_member_schedules_a_condition_on_a_restricted_property(self, _name, action, member, expected_status):
@@ -843,7 +844,7 @@ class TestScheduledChangeRestrictedProperties(APIBaseTest):
                 record_id=str(flag.id),
                 model_name="FeatureFlag",
                 payload=self.RESTRICTED_PAYLOAD
-                if action == "retime"
+                if action in ("retime", "retime_echoing_payload")
                 else {"operation": "update_status", "value": True},
                 scheduled_at=scheduled_at,
                 created_by=scheduler,
@@ -851,6 +852,11 @@ class TestScheduledChangeRestrictedProperties(APIBaseTest):
             edit = (
                 {"scheduled_at": (scheduled_at + timedelta(days=1)).isoformat()}
                 if action == "retime"
+                else {
+                    "scheduled_at": (scheduled_at + timedelta(days=1)).isoformat(),
+                    "payload": self.RESTRICTED_PAYLOAD,
+                }
+                if action == "retime_echoing_payload"
                 else {"payload": self.RESTRICTED_PAYLOAD}
             )
             response = self.client.patch(f"{url}{schedule.id}/", edit, format="json")

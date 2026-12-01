@@ -17,6 +17,7 @@ from prometheus_client import Counter
 from rest_framework.exceptions import ValidationError as DRFValidationError
 
 from posthog.exceptions_capture import capture_exception
+from posthog.models.team.team import DEPRECATED_ATTRS
 from posthog.query_creator_access import CreatorLeftOrganizationError, creator_access_revoked
 
 from products.approvals.backend.exceptions import ApprovalRequired
@@ -196,6 +197,7 @@ def process_scheduled_changes() -> None:
                 # the bound CR under select_for_update (the prefetched copy can be stale), and the
                 # rest of the loop only reads change_request_id — a local column needing no join.
                 .select_related("created_by", "team")
+                .defer(*(f"team__{attr}" for attr in DEPRECATED_ATTRS))
                 .filter(
                     executed_at__isnull=True,
                     scheduled_at__lte=timezone.now(),
@@ -233,7 +235,7 @@ def process_scheduled_changes() -> None:
                         raise
 
                     # A schedule applies with the access and approvals of the person who scheduled it.
-                    # Without that person, the approval gate and the dispatcher would act as the flag's creator.
+                    # Without that person, the approval gate would act as the flag's creator.
                     if creator_access_revoked(scheduled_change.created_by, scheduled_change.team):
                         raise CreatorLeftOrganizationError()
 

@@ -62,13 +62,62 @@ class TestLiteralMasking(SimpleTestCase):
             (
                 "a_url_parameter_named_like_a_secret_field",
                 "properties.url = 'https://example.com/login?user=ann&password=hunter22'",
-                "properties.url = 'https://example.com/login?user=ann&password=__masked_secret_1__'",
+                "properties.url = '__masked_secret_1__'",
             ),
             (
-                "a_known_secret_repeated_in_a_longer_value_and_in_a_comment",
-                "properties.password = 'hunter22' AND properties.header = 'Bearer hunter22' -- staging: hunter22",
-                "properties.password = '__masked_secret_1__' AND properties.header = 'Bearer __masked_secret_1__' "
-                "-- staging: __masked_secret_1__",
+                "a_secret_field_masks_every_literal_and_number_and_drops_the_comments",
+                "properties.password = 'hunter22' AND properties.header = 'Bearer hunter22' AND properties.tries > 3 "
+                "-- staging: hunter22",
+                "properties.password = '__masked_secret_1__' AND properties.header = '__masked_secret_2__' "
+                "AND properties.tries > __masked_secret_3__ ",
+            ),
+            (
+                "a_simple_case_on_a_secret_field",
+                "CASE properties.password WHEN 'hunter22' THEN 1 ELSE 0 END = 1",
+                "CASE properties.password WHEN '__masked_secret_1__' THEN __masked_secret_2__ "
+                "ELSE __masked_secret_3__ END = __masked_secret_2__",
+            ),
+            (
+                "a_nested_path_through_a_secret_field",
+                "properties.credentials.value = 'hunter22'",
+                "properties.credentials.value = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_field_in_a_subquery_comparison",
+                "properties.password IN (SELECT 'hunter22')",
+                "properties.password IN (SELECT '__masked_secret_1__')",
+            ),
+            (
+                "a_secret_compared_with_a_scalar_alias",
+                "properties.password = p",
+                "properties.password = p",
+                "WITH 'hunter22' AS p SELECT count() FROM events WHERE ",
+                "WITH '__masked_secret_1__' AS p SELECT count() FROM events WHERE ",
+            ),
+            (
+                "a_number_compared_with_a_secret_field",
+                "properties.token = 9876123456789012",
+                "properties.token = __masked_secret_1__",
+            ),
+            (
+                "a_secret_in_the_first_parameter_of_a_url_fragment",
+                "properties.url = 'https://example.com/app#access_token=shorttok9'",
+                "properties.url = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_parameter_without_a_scheme",
+                "properties.config = 'password=hunter22&user=ann'",
+                "properties.config = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_parameter_in_a_comment",
+                "event = 'login' -- password=hunter22",
+                "event = '__masked_secret_1__' ",
+            ),
+            (
+                "a_property_key_named_like_a_secret_stays",
+                "properties['api_key'] = 'short'",
+                "properties['api_key'] = '__masked_secret_1__'",
             ),
             (
                 "a_random_token_inside_a_longer_value_and_in_a_comment",
@@ -104,19 +153,19 @@ class TestLiteralMasking(SimpleTestCase):
                 None,
             ),
             (
-                "other_values_stay",
+                "other_values_and_numbers_stay",
                 "event = 'checkout_v2_step3_completed_for_web' AND properties.project = 'phc_FakePublicToken0123456789' "
-                "AND timestamp > '2026-01-01T00:00:00.000Z'",
+                "AND timestamp > '2026-01-01T00:00:00.000Z' AND properties.amount > 100",
                 None,
             ),
         ]
     )
     def test_mask_queries_masks_only_secrets_and_the_result_still_parses(
-        self, _name: str, condition: str, expected: str | None
+        self, _name: str, condition: str, expected: str | None, prefix: str = EVENTS, masked_prefix: str = EVENTS
     ) -> None:
-        [masked] = LiteralMasker().mask_queries([EVENTS + condition])
+        [masked] = LiteralMasker().mask_queries([prefix + condition])
 
-        assert masked == EVENTS + (expected or condition)
+        assert masked == masked_prefix + (expected or condition)
         parse_select(masked)
 
     def test_one_secret_gets_one_placeholder_in_every_query_and_in_the_measure(self) -> None:
@@ -129,14 +178,16 @@ class TestLiteralMasking(SimpleTestCase):
             ]
         )
         measure = masker.mask_text("count() on events where properties.api_key = 'short'")
+        numeric_measure = masker.mask_text("count() on events where properties.token = 9876123456789012")
 
         assert first == EVENTS + (
             "properties.note = '__masked_secret_1__' AND properties.header = 'Bearer __masked_secret_2__'"
         )
         assert second == EVENTS + (
-            "properties.api_key = '__masked_secret_1__' AND properties.backup = 'Token __masked_secret_2__'"
+            "properties.api_key = '__masked_secret_1__' AND properties.backup = '__masked_secret_3__'"
         )
         assert measure == "count() on events where properties.api_key = '__masked_secret_1__'"
+        assert numeric_measure == "count() on events where properties.token = __masked_secret_4__"
 
     @parameterized.expand(
         [

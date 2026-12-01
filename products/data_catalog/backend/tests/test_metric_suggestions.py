@@ -74,10 +74,11 @@ _DRAFTS: dict[str, dict[str, Any]] = {
         "definition": CHECKOUT,
         "merge_key": "checkouts",
     },
-    "webhook_sent": {
+    # The query names a secret field, so its event name is masked too, and the field name finds its prompt.
+    "properties.api_key": {
         "keep": True,
         "name": "webhooksSent",
-        "definition": "SELECT count() FROM events WHERE event = 'webhook_sent' "
+        "definition": "SELECT count() FROM events WHERE event = '__masked_secret_2__' "
         "AND properties.api_key = '__masked_secret_1__'",
         "merge_key": "webhooks",
     },
@@ -388,7 +389,7 @@ class TestSuggestMetricsForTeam(BaseTest):
 
         self._run(later, [self._shape(2, WEBHOOK)])
 
-        assert len([prompt for prompt in later.prompts if "webhook_sent" in prompt]) == 1
+        assert len([prompt for prompt in later.prompts if "properties.api_key" in prompt]) == 1
 
     def test_a_query_whose_table_name_has_a_secret_shape_gets_no_draft(self) -> None:
         # The read checks the stored query's tables, so a masked table name would hide the table it reads.

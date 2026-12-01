@@ -5,7 +5,9 @@ a comment in a query can hold a credential, and the drafter copies such a value 
 replaces each secret with a placeholder, so the prompts and the stored rows never hold the secret, and nothing puts it
 back.
 
-The masker changes no other value. Email addresses, IP addresses and ids go to the model and into the stored rows as
+When a query names a field like a secret field anywhere, the masker masks every string literal and every number in
+that query, and drops its comments, because a secret can sit in a shape that no narrower rule finds. A query that names
+no such field keeps its other values: email addresses, IP addresses and ids go to the model and into the stored rows as
 they are.
 """
 
@@ -37,7 +39,7 @@ your answer needs such a value, copy its placeholder exactly. Do not change a pl
 one."""
 
 # Raise this when the masker starts to mask more, so a run drafts again each measure that an older masker let through.
-MASKING_VERSION = 2
+MASKING_VERSION = 3
 
 # Field names are compared without case and without separators, so `apiKey`, `api_key` and `x-api-key` all match.
 _SECRET_FIELD_PARTS = (
@@ -125,6 +127,11 @@ _TOKEN = re.compile(rf"[A-Za-z0-9_.+~-]{{{_RANDOM_MIN_CHARS},}}")
 # A shorter known secret matches too much other text, such as a number or a keyword, outside the literal it came from.
 _KNOWN_SECRET_MIN_CHARS = 4
 _HOGQL_STRING_LITERAL = re.compile(r"'(?:[^'\\]|\\.|'')*'")
+# The key of a `key=value` pair in a URL, a connection string or a comment names a field too.
+_PAIR_KEY = re.compile(r"([^\s=&#?;:'\"/(),\[\]]+)=(?!=)")
+_WORD = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+_COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+_NUMBER = re.compile(r"(?<![\w$.])(?:0[xX][0-9A-Fa-f]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?![\w$])")
 
 
 @frozen
@@ -198,6 +205,36 @@ class _FieldNames(TraversingVisitor):
 
     def visit_select_set_query(self, node: ast.SelectSetQuery) -> None:
         return
+
+
+class _AllFieldNames(TraversingVisitor):
+    """The lowercase names of every field that a query reads, in each path part and in each subquery."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.names: set[str] = set()
+        self.keys: set[int] = set()
+
+    def visit_field(self, node: ast.Field) -> None:
+        self.names.update(part.lower() for part in node.chain if isinstance(part, str))
+
+    def visit_array_access(self, node: ast.ArrayAccess) -> None:
+        if isinstance(node.property, ast.Constant) and isinstance(node.property.value, str):
+            self.names.add(node.property.value.lower())
+            self.keys.add(id(node.property))
+        super().visit_array_access(node)
+
+    def visit_call(self, node: ast.Call) -> None:
+        if node.name.lower().startswith(_JSON_EXTRACT_PREFIX):
+            for arg in node.args[1:]:
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    self.names.add(arg.value.lower())
+                    self.keys.add(id(arg))
+        super().visit_call(node)
+
+
+def _pair_keys(texts: Iterable[str]) -> set[str]:
+    return {unquote(key).lower() for text in texts for key in _PAIR_KEY.findall(text)}
 
 
 class _StringValues(TraversingVisitor):
@@ -297,6 +334,9 @@ class LiteralMasker:
 
     def __init__(self) -> None:
         self._placeholders: dict[str, str] = {}
+        # The secrets that are masked wherever they appear. A value that only a query with a secret field holds is
+        # masked in that query alone, so a common value such as an event name stays visible in the other queries.
+        self._everywhere: set[str] = set()
 
     def mask_queries(self, queries: Sequence[str]) -> list[str | None]:
         """Each query with its secrets masked, or None for a query that does not parse.
@@ -304,21 +344,23 @@ class LiteralMasker:
         A value that one query compares with a secret field is masked in every query of the call, so the order of the
         queries does not change which values stay visible.
         """
-        parsed: list[ast.SelectQuery | ast.SelectSetQuery | None] = []
+        parsed: list[tuple[ast.SelectQuery | ast.SelectSetQuery, _AllFieldNames] | None] = []
         for sql in queries:
             try:
                 node = parse_select(sql)
             except (BaseHogQLError, RecursionError):
                 parsed.append(None)
                 continue
-            parsed.append(node)
+            fields = _AllFieldNames()
+            fields.visit(node)
+            parsed.append((node, fields))
             compared = _ComparedWithSecretFields()
             compared.visit(node)
             for value in compared.values:
                 self._placeholder_for(value)
         return [
-            None if node is None else self._mask_known(self._mask_query(sql, node))
-            for sql, node in zip(queries, parsed)
+            None if item is None else self._mask_known(self._mask_query(sql, *item))
+            for sql, item in zip(queries, parsed)
         ]
 
     def mask_text(self, text: str) -> str:
@@ -326,13 +368,22 @@ class LiteralMasker:
 
         Call it after :meth:`mask_queries`, so a value that a query compares with a secret field is known.
         """
+        literals = list(_HOGQL_STRING_LITERAL.finditer(text))
+        outside = _HOGQL_STRING_LITERAL.sub(" ", text)
+        # The text is not parsed, so each word outside the literals and each literal counts as a field name. That masks
+        # more than the query rule, never less.
+        every_literal = _names_a_secret(
+            [word.lower() for word in _WORD.findall(outside)]
+            + [match.group(0)[1:-1].lower() for match in literals]
+            + list(_pair_keys([text]))
+        )
         pieces: list[str] = []
         cursor = 0
-        for match in _HOGQL_STRING_LITERAL.finditer(text):
-            pieces.append(self._mask_spans(text[cursor : match.start()]))
-            pieces.append(self._mask_literal(match.group(0)))
+        for match in literals:
+            pieces.append(self._mask_between(text[cursor : match.start()], every_literal))
+            pieces.append(self._mask_literal(match.group(0), every_literal))
             cursor = match.end()
-        pieces.append(self._mask_spans(text[cursor:]))
+        pieces.append(self._mask_between(text[cursor:], every_literal))
         return self._mask_known("".join(pieces))
 
     def unknown_placeholders(self, text: str) -> list[str]:
@@ -340,13 +391,18 @@ class LiteralMasker:
         issued = set(self._placeholders.values())
         return [match.group(0) for match in _PLACEHOLDER_VARIANT.finditer(text) if match.group(0) not in issued]
 
-    def _placeholder_for(self, secret: str) -> str:
+    def _placeholder_for(self, secret: str, *, everywhere: bool = True) -> str:
         if secret not in self._placeholders:
             self._placeholders[secret] = f"__masked_secret_{len(self._placeholders) + 1}__"
+        if everywhere:
+            self._everywhere.add(secret)
         return self._placeholders[secret]
 
-    def _mask_value(self, value: str) -> str:
-        if value in self._placeholders:
+    def _mask_value(self, value: str, every_literal: bool = False) -> str:
+        # An empty value or a bare wildcard holds no secret, and its placeholder would hide what the query tests.
+        if every_literal and value.strip("% "):
+            return self._placeholder_for(value, everywhere=False)
+        if value in self._everywhere:
             return self._placeholders[value]
         core = value.strip("%")
         if _looks_random(core):
@@ -355,7 +411,7 @@ class LiteralMasker:
 
     def _known_secrets(self) -> re.Pattern[str] | None:
         secrets = sorted(
-            (secret for secret in self._placeholders if len(secret) >= _KNOWN_SECRET_MIN_CHARS), key=len, reverse=True
+            (secret for secret in self._everywhere if len(secret) >= _KNOWN_SECRET_MIN_CHARS), key=len, reverse=True
         )
         if not secrets:
             return None
@@ -379,19 +435,32 @@ class LiteralMasker:
         pieces.append(text[cursor:])
         return "".join(pieces)
 
-    def _mask_literal(self, literal: str) -> str:
+    def _mask_between(self, text: str, every_literal: bool) -> str:
+        """Mask the text between two literals: comments, quoted identifiers, numbers and keywords."""
+        if not every_literal:
+            return self._mask_spans(text)
+        text = self._mask_spans(_COMMENT.sub("", text))
+        # A bare placeholder parses wherever a number does, such as after LIMIT or INTERVAL, and a quoted one does not.
+        return _NUMBER.sub(lambda match: self._placeholder_for(match.group(0), everywhere=False), text)
+
+    def _mask_literal(self, literal: str, every_literal: bool = False) -> str:
         try:
             constant = parse_expr(literal)
         except BaseHogQLError:
-            return self._mask_spans(literal)
+            constant = None
         if not isinstance(constant, ast.Constant) or not isinstance(constant.value, str):
+            if every_literal:
+                return escape_hogql_string(self._placeholder_for(literal, everywhere=False))
             return self._mask_spans(literal)
-        masked = self._mask_value(constant.value)
+        masked = self._mask_value(constant.value, every_literal)
         return literal if masked == constant.value else escape_hogql_string(masked)
 
-    def _mask_query(self, sql: str, node: ast.SelectQuery | ast.SelectSetQuery) -> str:
+    def _mask_query(self, sql: str, node: ast.SelectQuery | ast.SelectSetQuery, fields: _AllFieldNames) -> str:
         constants = _StringConstants(sql)
         constants.visit(node)
+        every_literal = _names_a_secret(
+            fields.names | _pair_keys([sql, *(constant.value for constant in constants.constants)])
+        )
         pieces: list[str] = []
         cursor = 0
         for constant in sorted(constants.constants, key=lambda constant: constant.start or 0):
@@ -399,11 +468,12 @@ class LiteralMasker:
             if start < cursor:
                 continue
             # Comments and quoted identifiers sit between the literals, and they can hold a secret too.
-            pieces.append(self._mask_spans(sql[cursor:start]))
-            masked = self._mask_value(constant.value)
+            pieces.append(self._mask_between(sql[cursor:start], every_literal))
+            # A property key names the field, so it stays, and the draft can still read the field.
+            masked = self._mask_value(constant.value, every_literal and id(constant) not in fields.keys)
             pieces.append(sql[start:end] if masked == constant.value else escape_hogql_string(masked))
             cursor = end
-        pieces.append(self._mask_spans(sql[cursor:]))
+        pieces.append(self._mask_between(sql[cursor:], every_literal))
         return "".join(pieces)
 
 

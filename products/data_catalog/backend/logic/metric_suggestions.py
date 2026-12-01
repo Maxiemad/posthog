@@ -18,6 +18,7 @@ from django.utils import timezone
 import structlog
 import posthoganalytics
 from pydantic import TypeAdapter
+from rest_framework.exceptions import ValidationError
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
@@ -33,7 +34,7 @@ from ..facade.contracts import ProposedMetric, SuggestedMetric, UncoveredGroup
 from ..facade.enums import PROPOSED_METRICS_UI_FLAG_KEY
 from ..models import MetricSuggestion
 from .agent_query_log import fetch_agent_runs, scout_client_names
-from .literal_masking import LiteralMasker, holds_placeholder
+from .literal_masking import MASKING_VERSION, LiteralMasker, holds_placeholder
 from .metric_fingerprint import CatalogIndex
 from .proposed_metrics_gate import project_is_eligible, team_may_compute
 from .query_format import readable_sql
@@ -49,12 +50,16 @@ from .usage_uncovered import (
     fold_human_shapes,
     proposed_metrics_for,
 )
+from .validation import table_names_as_written
 
 logger = structlog.get_logger(__name__)
 
 # The limit of one attempt of the team step. Sized to the page cap of human query shapes, which the step parses one
 # by one, plus the drafts. The project's run reservation lasts this long, so it outlives the attempt that holds it.
 TEAM_RUN_TIMEOUT = timedelta(hours=2)
+# The draft_model column of a stored draft. It names the masking version too, so a masker that masks more drafts each
+# measure again instead of reusing text that an older masker let through.
+DRAFT_CACHE_KEY = f"{DRAFT_MODEL}+masking-{MASKING_VERSION}"
 # Each run folds the project's query log and can spend model calls.
 MANUAL_RUN_COOLDOWN = timedelta(hours=1)
 # A row holds text from the project's queries, so it lives this long after the last run that listed its measure.
@@ -144,11 +149,13 @@ class SuggestionRun:
 def stored_drafts(team_id: int, digests: Iterable[str]) -> dict[str, ProposalDraft | None]:
     """The stored draft of each measure, or None for a measure the drafter called noise or a person dismissed.
 
-    A draft from another model is not reused, so a change of the draft model redrafts every measure once. A dismissed
-    measure counts as stored whatever its model, so a run neither drafts it again nor writes text into its row.
+    A draft from another model or another masking version is not reused, so such a change redrafts every measure once.
+    A draft that holds a placeholder is not reused either: each run numbers its placeholders afresh, so the stored
+    placeholder can stand for another secret in this run. A dismissed measure counts as stored whatever its model, so a
+    run neither drafts it again nor writes text into its row.
     """
     rows = MetricSuggestion.objects.for_team(team_id).filter(
-        Q(draft_model=DRAFT_MODEL) | Q(dismissed=True), fingerprint_digest__in=list(digests)
+        Q(draft_model=DRAFT_CACHE_KEY) | Q(dismissed=True), fingerprint_digest__in=list(digests)
     )
     return {
         row.fingerprint_digest: None
@@ -157,6 +164,9 @@ def stored_drafts(team_id: int, digests: Iterable[str]) -> dict[str, ProposalDra
             name=row.name, description=row.description, definition=row.definition, merge_key=row.merge_key
         )
         for row in rows
+        if row.noise
+        or row.dismissed
+        or not any(holds_placeholder(text) for text in (row.name, row.description, row.definition))
     }
 
 
@@ -220,7 +230,7 @@ def store_suggestions(
                     description=draft.description if draft else "",
                     definition=draft.definition if draft else "",
                     merge_key=draft.merge_key if draft else "",
-                    draft_model=DRAFT_MODEL,
+                    draft_model=DRAFT_CACHE_KEY,
                     renewed_at=renewed_at,
                 )
                 for digest, draft in drafted.items()
@@ -339,13 +349,26 @@ def _fold_query_log_agents(
     return folder.groups(CatalogIndex.for_team(team))
 
 
+def _same_tables(sql: str, masked_sql: str) -> bool:
+    try:
+        return table_names_as_written({"query": sql}, keep_table_functions=True) == table_names_as_written(
+            {"query": masked_sql}, keep_table_functions=True
+        )
+    except ValidationError:
+        return False
+
+
 def _masked_candidates(masker: LiteralMasker, groups: list[UncoveredGroup]) -> list[UncoveredGroup]:
-    """The groups with their secrets masked. A group whose query does not parse cannot be masked, so it is left out."""
+    """The groups with their secrets masked. A group whose query does not parse cannot be masked, so it is left out.
+
+    A read checks the stored query's tables against the reader's denied tables. So a group whose masked query names
+    other tables than its query, such as a table name with a secret's shape, is left out too.
+    """
     queries = masker.mask_queries([group.sample_sql for group in groups])
     return [
         dataclasses.replace(group, sample_sql=sql, measure=masker.mask_text(group.measure))
         for group, sql in zip(groups, queries, strict=True)
-        if sql is not None
+        if sql is not None and _same_tables(group.sample_sql, sql)
     ]
 
 

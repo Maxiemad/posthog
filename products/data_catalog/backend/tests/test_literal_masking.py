@@ -60,6 +60,37 @@ class TestLiteralMasking(SimpleTestCase):
                 "AND event = 'purchase' -- and __masked_secret_1__",
             ),
             (
+                "a_known_secret_repeated_in_a_longer_value_and_in_a_comment",
+                "properties.password = 'hunter22' AND properties.header = 'Bearer hunter22' -- staging: hunter22",
+                "properties.password = '__masked_secret_1__' AND properties.header = 'Bearer __masked_secret_1__' "
+                "-- staging: __masked_secret_1__",
+            ),
+            (
+                "a_random_token_inside_a_longer_value_and_in_a_comment",
+                "properties.header = 'Bearer Zq3Lr8Wx2Nk5Tb9Vm1Hc7Yp4Gd6Jf0Ss' -- old Xq3Lr8Wx2Nk5Tb9Vm1Hc7Yp4Gd6Jf0Ss",
+                "properties.header = 'Bearer __masked_secret_1__' -- old __masked_secret_2__",
+            ),
+            (
+                "a_comparison_call_in_capitals",
+                "EQUALS(properties.token, 'shortish')",
+                "EQUALS(properties.token, '__masked_secret_1__')",
+            ),
+            (
+                "a_secret_field_in_camel_case",
+                "properties.apiKey = 'shortish'",
+                "properties.apiKey = '__masked_secret_1__'",
+            ),
+            (
+                "another_spelling_of_a_secret_field",
+                "properties.pwd = 'shortish'",
+                "properties.pwd = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_field_compared_with_is_not_distinct_from",
+                "properties.password IS NOT DISTINCT FROM 'shortish'",
+                "properties.password IS NOT DISTINCT FROM '__masked_secret_1__'",
+            ),
+            (
                 "personal_values_stay",
                 "distinct_id IN ('user-one', 'user-two') AND person.properties.email = 'ann@example.com' "
                 "AND properties.$ip = '192.0.2.10' AND properties.origin = '2001:db8::10' "

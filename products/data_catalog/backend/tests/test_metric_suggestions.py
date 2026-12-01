@@ -30,6 +30,7 @@ from products.data_catalog.backend.logic import metric_suggestions, usage_uncove
 from products.data_catalog.backend.logic.agent_query_log import AgentRun
 from products.data_catalog.backend.logic.measure_fingerprint import extract_measures
 from products.data_catalog.backend.logic.metric_suggestions import (
+    DRAFT_CACHE_KEY,
     DraftsUnavailable,
     RunHolder,
     SuggestionRun,
@@ -217,9 +218,9 @@ class TestSuggestMetricsForTeam(BaseTest):
         ]
         assert lists[0][0].proposal.agents == AgentSource(people=1, sessions=1, runs=3)
         assert sorted(MetricSuggestion.objects.for_team(self.team.id).values_list("name", "noise", "draft_model")) == [
-            ("", True, DRAFT_MODEL),
-            ("paidRevenue", False, DRAFT_MODEL),
-            ("proSessionLength", False, DRAFT_MODEL),
+            ("", True, DRAFT_CACHE_KEY),
+            ("paidRevenue", False, DRAFT_CACHE_KEY),
+            ("proSessionLength", False, DRAFT_CACHE_KEY),
         ]
 
     def test_an_organization_without_ai_consent_gets_no_queries_or_drafts(self) -> None:
@@ -262,7 +263,7 @@ class TestSuggestMetricsForTeam(BaseTest):
         self._run(_Drafter(), shapes)
         stored = suggested_metrics(self.team.id)
 
-        with patch.object(metric_suggestions, "DRAFT_MODEL", "an-invented-newer-model"):
+        with patch.object(metric_suggestions, "DRAFT_CACHE_KEY", "an-invented-newer-model"):
             with self.assertRaises(DraftsUnavailable):
                 self._run(_Drafter(failing=frozenset({"purchase", "$exception"})), shapes)
             kept = suggested_metrics(self.team.id)
@@ -349,7 +350,7 @@ class TestSuggestMetricsForTeam(BaseTest):
         cleared = MetricSuggestion.objects.for_team(self.team.id).values(*texts).get(dismissed=True)
         later = _Drafter()
         # A new draft model redrafts every measure that is not dismissed.
-        with patch.object(metric_suggestions, "DRAFT_MODEL", "an-invented-newer-model"):
+        with patch.object(metric_suggestions, "DRAFT_CACHE_KEY", "an-invented-newer-model"):
             self._run(later, shapes)
 
         assert dismissed
@@ -379,6 +380,26 @@ class TestSuggestMetricsForTeam(BaseTest):
             if value not in text
         ] == []
         assert len(drafter.prompts) == 2
+
+    def test_a_later_run_drafts_again_a_measure_whose_stored_draft_holds_a_placeholder(self) -> None:
+        # Each run numbers its placeholders afresh, so a stored placeholder can stand for another secret in this run.
+        self._run(_Drafter(), [self._shape(2, WEBHOOK)])
+        later = _Drafter()
+
+        self._run(later, [self._shape(2, WEBHOOK)])
+
+        assert len([prompt for prompt in later.prompts if "webhook_sent" in prompt]) == 1
+
+    def test_a_query_whose_table_name_has_a_secret_shape_gets_no_draft(self) -> None:
+        # The read checks the stored query's tables, so a masked table name would hide the table it reads.
+        drafter = _Drafter()
+
+        self._run(
+            drafter,
+            [self._shape(1, "SELECT count() FROM phx_FakeKeyForTests0123456789 WHERE event = 'purchase'")],
+        )
+
+        assert drafter.prompts == []
 
     def test_a_draft_with_a_placeholder_that_no_prompt_held_counts_as_a_failed_draft(self) -> None:
         drafter = _Drafter()

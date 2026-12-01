@@ -35,33 +35,50 @@ one secret, such as an API key, a token or a password. The same placeholder alwa
 your answer needs such a value, copy its placeholder exactly. Do not change a placeholder, and do not make up a new \
 one."""
 
-_SECRET_FIELD_PARTS = ("token", "secret", "password", "api_key", "authorization", "cookie")
+# Raise this when the masker starts to mask more, so a run drafts again each measure that an older masker let through.
+MASKING_VERSION = 2
+
+# Field names are compared without case and without separators, so `apiKey`, `api_key` and `x-api-key` all match.
+_SECRET_FIELD_PARTS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "pwd",
+    "apikey",
+    "privatekey",
+    "credential",
+    "authorization",
+    "cookie",
+)
+# HogQL takes function names in any case, so the names are compared in lowercase.
 _COMPARISON_CALLS = frozenset(
     {
         "equals",
-        "notEquals",
+        "notequals",
         "less",
-        "lessOrEquals",
+        "lessorequals",
         "greater",
-        "greaterOrEquals",
+        "greaterorequals",
         "in",
-        "notIn",
-        "globalIn",
-        "globalNotIn",
+        "notin",
+        "globalin",
+        "globalnotin",
         "has",
-        "hasAny",
-        "hasAll",
+        "hasany",
+        "hasall",
         "like",
         "ilike",
-        "notLike",
-        "notILike",
+        "notlike",
+        "notilike",
         "match",
-        "startsWith",
-        "endsWith",
+        "startswith",
+        "endswith",
         "position",
-        "positionCaseInsensitive",
-        "multiSearchAny",
-        "multiMatchAny",
+        "positioncaseinsensitive",
+        "multisearchany",
+        "multimatchany",
     }
 )
 # The JSONExtract functions take the property key as a string argument, so the key names a field and is not a value.
@@ -96,11 +113,16 @@ _EMAIL = re.compile(
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}(?![\w-])"
 )
 _UUID = re.compile(r"(?<![0-9A-Fa-f-])[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}(?![0-9A-Fa-f-])")
-_URL_PARAMETER_VALUE = re.compile(r"(?<=[?&])[^=&#\s]+=([^&#\s]+)")
+# The key leaves out `?`, so a long run of `?` costs one scan and not one scan for each `?`.
+_URL_PARAMETER_VALUE = re.compile(r"(?<=[?&])[^=&#?\s]+=([^&#\s]+)")
 # A random string is long, has no space, and has letters and digits mixed: a letter touches a digit at least this many
 # times. Event names, property values and dates touch a digit a few times at most.
 _RANDOM_MIN_CHARS = 24
 _RANDOM_MIN_LETTER_DIGIT_TOUCHES = 6
+# A random string inside a longer text, such as the token after `Bearer ` or the last part of a webhook URL.
+_TOKEN = re.compile(rf"[A-Za-z0-9_.+~-]{{{_RANDOM_MIN_CHARS},}}")
+# A shorter known secret matches too much other text, such as a number or a keyword, outside the literal it came from.
+_KNOWN_SECRET_MIN_CHARS = 4
 _HOGQL_STRING_LITERAL = re.compile(r"'(?:[^'\\]|\\.|'')*'")
 
 
@@ -123,17 +145,22 @@ def _looks_random(text: str) -> bool:
     return touches >= _RANDOM_MIN_LETTER_DIGIT_TOUCHES
 
 
-def _secret_spans(text: str) -> list[_Span]:
-    """The parts of ``text`` that have a secret shape, in text order, without overlaps."""
+def _secret_spans(text: str, known: re.Pattern[str] | None = None) -> list[_Span]:
+    """The parts of ``text`` that have a secret shape or match ``known``, in text order, without overlaps."""
     found: list[_Span] = [
         _Span(start=match.start(), end=match.end()) for pattern in _SECRET_SHAPES for match in pattern.finditer(text)
     ]
+    if known is not None:
+        found.extend(_Span(start=match.start(), end=match.end()) for match in known.finditer(text))
     if "://" in text:
         found.extend(
             _Span(start=match.start(1), end=match.end(1))
             for match in _URL_PARAMETER_VALUE.finditer(text)
             if _looks_random(match.group(1))
         )
+    found.extend(
+        _Span(start=match.start(), end=match.end()) for match in _TOKEN.finditer(text) if _looks_random(match.group(0))
+    )
     kept: list[_Span] = []
     for span in found:
         if all(span.end <= other.start or span.start >= other.end for other in kept):
@@ -201,7 +228,7 @@ class _StringValues(TraversingVisitor):
 
 
 def _names_a_secret(field_names: Iterable[str]) -> bool:
-    return any(part in name for name in field_names for part in _SECRET_FIELD_PARTS)
+    return any(part in re.sub(r"[^a-z0-9]", "", name) for name in field_names for part in _SECRET_FIELD_PARTS)
 
 
 class _ComparedWithSecretFields(TraversingVisitor):
@@ -215,8 +242,16 @@ class _ComparedWithSecretFields(TraversingVisitor):
         self._compare([node.left, node.right])
         super().visit_compare_operation(node)
 
+    def visit_is_distinct_from(self, node: ast.IsDistinctFrom) -> None:
+        self._compare([node.left, node.right])
+        super().visit_is_distinct_from(node)
+
+    def visit_between_expr(self, node: ast.BetweenExpr) -> None:
+        self._compare([node.expr, node.low, node.high])
+        super().visit_between_expr(node)
+
     def visit_call(self, node: ast.Call) -> None:
-        if node.name in _COMPARISON_CALLS:
+        if node.name.lower() in _COMPARISON_CALLS:
             self._compare(node.args)
         super().visit_call(node)
 
@@ -279,7 +314,10 @@ class LiteralMasker:
             compared.visit(node)
             for value in compared.values:
                 self._placeholder_for(value)
-        return [None if node is None else self._mask_query(sql, node) for sql, node in zip(queries, parsed)]
+        return [
+            None if node is None else self._mask_known(self._mask_query(sql, node))
+            for sql, node in zip(queries, parsed)
+        ]
 
     def mask_text(self, text: str) -> str:
         """Mask a text that holds HogQL string literals but is not a query, such as the description of a measure.
@@ -293,7 +331,7 @@ class LiteralMasker:
             pieces.append(self._mask_literal(match.group(0)))
             cursor = match.end()
         pieces.append(self._mask_spans(text[cursor:]))
-        return "".join(pieces)
+        return self._mask_known("".join(pieces))
 
     def unknown_placeholders(self, text: str) -> list[str]:
         """The placeholders in ``text`` that this run did not issue, such as one that a model made up."""
@@ -313,10 +351,26 @@ class LiteralMasker:
             return value.replace(core, self._placeholder_for(core), 1)
         return self._mask_spans(value)
 
+    def _known_secrets(self) -> re.Pattern[str] | None:
+        secrets = sorted(
+            (secret for secret in self._placeholders if len(secret) >= _KNOWN_SECRET_MIN_CHARS), key=len, reverse=True
+        )
+        if not secrets:
+            return None
+        return re.compile(rf"(?<![A-Za-z0-9_])(?:{'|'.join(map(re.escape, secrets))})(?![A-Za-z0-9_])")
+
+    def _mask_known(self, text: str) -> str:
+        """Replace each secret the run knows wherever it appears in ``text``.
+
+        A secret found in a later literal, or repeated in a comment or inside a longer value, is masked there too.
+        """
+        known = self._known_secrets()
+        return text if known is None else known.sub(lambda match: self._placeholders[match.group(0)], text)
+
     def _mask_spans(self, text: str) -> str:
         pieces: list[str] = []
         cursor = 0
-        for span in _secret_spans(text):
+        for span in _secret_spans(text, self._known_secrets()):
             pieces.append(text[cursor : span.start])
             pieces.append(self._placeholder_for(text[span.start : span.end]))
             cursor = span.end

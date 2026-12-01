@@ -722,12 +722,24 @@ class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
         if not api.proposed_metrics_enabled(cast(User, request.user), self.team):
             raise NotFound()
 
+    def _may_query(self, request: Request) -> bool:
+        # Session users carry no scopes, and AccessControlPermission checks only the data_catalog resource, so
+        # check query RBAC here. Each suggestion comes from the project's queries and holds a query of its own.
+        return authorization.check(
+            resource=Resource(type=ResourceType.QUERY, project_id=self.team.pk),
+            action=Action.VIEW,
+            subject=request_subject(request),
+        )
+
     @extend_schema(responses={200: MetricSuggestionListSerializer})
     def list(self, request: Request, **kwargs) -> Response:
         """The project's proposed metrics that you may see. enabled says whether proposed metrics are on for you."""
         user = cast(User, request.user)
         if not api.proposed_metrics_enabled(user, self.team):
             return Response(MetricSuggestionListSerializer({"enabled": False, "results": []}).data)
+        # A person without query access sees no suggestions, so the list stays on and holds none.
+        if not self._may_query(request):
+            return Response(MetricSuggestionListSerializer({"enabled": True, "results": []}).data)
         reader = api.usage_reader(self.team, user, self.user_access_control)
         suggestions = api.metric_suggestions_for_reader(self.team_id, reader)
         return Response(MetricSuggestionListSerializer({"enabled": True, "results": suggestions}).data)
@@ -744,6 +756,7 @@ class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
             ),
             404: OpenApiResponse(description="Proposed metrics are not on for you."),
             409: OpenApiResponse(description="A manual run is already in progress for this project."),
+            429: OpenApiResponse(description="A manual run started less than an hour ago."),
             503: OpenApiResponse(description="The rollout list could not be read, so no run started."),
         },
         required_scopes=["data_catalog:write", "query:read"],
@@ -751,13 +764,7 @@ class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
     def refresh(self, request: Request, **kwargs) -> Response:
         """Start a run of proposed metrics for this project now. The run passes the same checks as the weekly run."""
         self._require_enabled(request)
-        # The run reads the project's query log. Session users carry no scopes, and AccessControlPermission
-        # checks only the data_catalog resource, so check query RBAC here.
-        if not authorization.check(
-            resource=Resource(type=ResourceType.QUERY, project_id=self.team.pk),
-            action=Action.VIEW,
-            subject=request_subject(request),
-        ):
+        if not self._may_query(request):
             raise PermissionDenied("You need query access to refresh suggested metrics.")
         try:
             api.start_proposed_metrics_run(self.team_id, cast(User, request.user).id)
@@ -770,6 +777,13 @@ class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
             return Response(
                 {"detail": "Suggested metrics are already refreshing for this project."},
                 status=status.HTTP_409_CONFLICT,
+            )
+        except api.ProposedMetricsCooldown:
+            return Response(
+                {
+                    "detail": "A refresh of suggested metrics started less than an hour ago for this project. Try again later."
+                },
+                status=status.HTTP_429_TOO_MANY_REQUESTS,
             )
         except api.ComputeListUnavailable:
             return Response(
@@ -798,7 +812,8 @@ class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
         """Dismiss a proposed metric for the whole project. A later run does not bring it back."""
         self._require_enabled(request)
         reader = api.usage_reader(self.team, cast(User, request.user), self.user_access_control)
-        if not api.dismiss_suggestion(self.team_id, UUID(pk), reader):
+        # A person without query access sees no suggestions, so the list they may see holds none to dismiss.
+        if not self._may_query(request) or not api.dismiss_suggestion(self.team_id, UUID(pk), reader):
             raise NotFound("This suggested metric is no longer in the list. Reload the list to see the current ones.")
         return Response(status=status.HTTP_204_NO_CONTENT)
 

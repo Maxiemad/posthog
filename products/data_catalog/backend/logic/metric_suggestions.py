@@ -52,17 +52,23 @@ logger = structlog.get_logger(__name__)
 # The limit of one attempt of the team step. Sized to the page cap of human query shapes, which the step parses one
 # by one, plus the drafts. The project's run reservation lasts this long, so it outlives the attempt that holds it.
 TEAM_RUN_TIMEOUT = timedelta(hours=2)
+# Each run folds the project's query log and can spend model calls.
+MANUAL_RUN_COOLDOWN = timedelta(hours=1)
 
 _PROPOSAL_ADAPTER = TypeAdapter(ProposedMetric)
 
-# Takes the reservation, or renews it for its own holder. A retry of an attempt that died keeps its holder, so the
-# retry takes over the reservation that the dead attempt left.
+# Takes the reservation, renews it for its own holder, or takes it over from an earlier attempt of the same step. A
+# retry after a heartbeat timeout can start while the earlier attempt still runs, so each attempt holds its own value,
+# and the earlier attempt can then neither renew nor release the reservation of the retry.
 _RESERVE_RUN_SCRIPT = """
-if redis.call("set", KEYS[1], ARGV[1], "NX", "EX", ARGV[2]) then
+local current = redis.call("get", KEYS[1])
+if not current or current == ARGV[1] then
+    redis.call("set", KEYS[1], ARGV[1], "EX", ARGV[2])
     return 1
 end
-if redis.call("get", KEYS[1]) == ARGV[1] then
-    redis.call("expire", KEYS[1], ARGV[2])
+local step, attempt = string.match(current, "^(.*)#(%d+)$")
+if step == ARGV[3] and tonumber(attempt) < tonumber(ARGV[4]) then
+    redis.call("set", KEYS[1], ARGV[1], "EX", ARGV[2])
     return 1
 end
 return 0
@@ -82,6 +88,22 @@ class ProjectNotEligible(Exception):
 
 class ProposedMetricsRunInFlight(Exception):
     """A manual run for this project has not finished yet."""
+
+
+class ProposedMetricsCooldown(Exception):
+    """A manual run for this project started less than ``MANUAL_RUN_COOLDOWN`` ago."""
+
+
+@frozen
+class RunHolder:
+    """One attempt of one team step. A retry of the step keeps ``step`` and gets a higher ``attempt``."""
+
+    step: str
+    attempt: int
+
+    @property
+    def value(self) -> str:
+        return f"{self.step}#{self.attempt}"
 
 
 class DraftsUnavailable(Exception):
@@ -333,37 +355,43 @@ async def _suggest_metrics_for_team(
     )
 
 
+def _manual_run_cooldown_key(canonical_team_id: int) -> str:
+    return f"data-catalog-proposed-metrics-manual-run:{canonical_team_id}"
+
+
 def _run_reservation_key(canonical_team_id: int) -> str:
     return f"data-catalog-proposed-metrics-run:{canonical_team_id}"
 
 
-def _reserve_run(canonical_team_id: int, holder: str) -> bool:
+def _reserve_run(canonical_team_id: int, holder: RunHolder) -> bool:
     return bool(
         get_client().eval(
             _RESERVE_RUN_SCRIPT,
             1,
             _run_reservation_key(canonical_team_id),
-            holder,
+            holder.value,
             int(TEAM_RUN_TIMEOUT.total_seconds()),
+            holder.step,
+            holder.attempt,
         )
     )
 
 
-def _release_run(canonical_team_id: int, holder: str) -> None:
+def _release_run(canonical_team_id: int, holder: RunHolder) -> None:
     try:
-        get_client().eval(_RELEASE_RUN_SCRIPT, 1, _run_reservation_key(canonical_team_id), holder)
+        get_client().eval(_RELEASE_RUN_SCRIPT, 1, _run_reservation_key(canonical_team_id), holder.value)
     except Exception:
         # The reservation expires on its own, so a failed release only delays the next run of the project.
         logger.warning("data_catalog_proposed_metrics_release_failed", team_id=canonical_team_id, exc_info=True)
 
 
 async def suggest_metrics_for_team(
-    *, team_id: int, window: UsageWindow, heartbeat: Callable[[], None], holder: str
+    *, team_id: int, window: UsageWindow, heartbeat: Callable[[], None], holder: RunHolder
 ) -> SuggestionRun:
     """Run the team's step while it holds the project's run reservation. Skip the team when another run holds it.
 
     The weekly run and a manual run both pass here, and two runs for one project would repeat the same model calls.
-    ``holder`` names the attempt, and a retry of the attempt keeps the same holder.
+    ``holder`` names the attempt. A later attempt of the same step takes the reservation over from an earlier one.
     """
     canonical_team_id = await database_sync_to_async(resolve_effective_team_id, thread_sensitive=False)(team_id)
     if not await asyncio.to_thread(_reserve_run, canonical_team_id, holder):
@@ -393,6 +421,11 @@ def start_proposed_metrics_run(team_id: int, user_id: int) -> None:
         raise ProjectNotEligible()
     # One id per project, so a second start while a manual run is in flight fails instead of drafting twice.
     workflow_id = f"{PROPOSED_METRICS_WORKFLOW_NAME}-team-{canonical_team_id}"
+    # Temporal accepts the workflow id again once the earlier run closes, so the id alone does not limit how often
+    # runs start. Session requests skip the default API throttles, so the cooldown is the only limit for them.
+    cooldown_key = _manual_run_cooldown_key(canonical_team_id)
+    if not get_client().set(cooldown_key, user_id, nx=True, ex=int(MANUAL_RUN_COOLDOWN.total_seconds())):
+        raise ProposedMetricsCooldown()
     try:
         asyncio.run(
             sync_connect().start_workflow(
@@ -404,8 +437,12 @@ def start_proposed_metrics_run(team_id: int, user_id: int) -> None:
                 execution_timeout=PROPOSED_METRICS_EXECUTION_TIMEOUT,
             )
         )
-    except WorkflowAlreadyStartedError as error:
-        raise ProposedMetricsRunInFlight() from error
+    except Exception as error:
+        # A start that failed spent no compute, so it does not hold back the next start.
+        get_client().delete(cooldown_key)
+        if isinstance(error, WorkflowAlreadyStartedError):
+            raise ProposedMetricsRunInFlight() from error
+        raise
     logger.info(
         "data_catalog_proposed_metrics_manual_run_started",
         team_id=canonical_team_id,

@@ -29,6 +29,7 @@ from products.data_catalog.backend.logic.agent_query_log import AgentRun
 from products.data_catalog.backend.logic.measure_fingerprint import extract_measures
 from products.data_catalog.backend.logic.metric_suggestions import (
     DraftsUnavailable,
+    RunHolder,
     SuggestionRun,
     dismiss_suggestion,
     store_suggestions,
@@ -42,6 +43,7 @@ from products.data_catalog.backend.models import MetricSuggestion
 from products.data_catalog.backend.temporal.proposed_metrics.types import ProposedMetricsInput
 from products.product_analytics.backend.facade.models import Insight
 
+_WEEKLY_RUN = RunHolder(step="weekly-run", attempt=1)
 REVENUE = "SELECT sum(properties.amount) FROM events WHERE event = 'purchase' AND properties.paid = true"
 ERRORS = "SELECT count() FROM events WHERE event = '$exception' AND properties.level = 'fatal'"
 DURATION = "SELECT avg(properties.duration) FROM events WHERE event = 'session_ended' AND properties.plan = 'pro'"
@@ -136,7 +138,7 @@ class TestSuggestMetricsForTeam(BaseTest):
         shapes: list[HumanShape],
         agent_runs: list[AgentRun] | None = None,
         during: Mapping[str, Callable[[], None]] | None = None,
-        holder: str = "weekly-run",
+        holder: RunHolder = _WEEKLY_RUN,
     ) -> SuggestionRun:
         with self._week(drafter, shapes, agent_runs or [], during):
             return async_to_sync(suggest_metrics_for_team)(
@@ -266,12 +268,12 @@ class TestSuggestMetricsForTeam(BaseTest):
 
     @parameterized.expand(
         [
-            ("another_run_skips_the_project", "manual-run", True),
-            ("a_retry_of_the_holding_attempt_takes_it_over", "weekly-run", False),
+            ("another_run_skips_the_project", RunHolder(step="manual-run", attempt=1), True),
+            ("a_retry_of_the_holding_step_takes_it_over", RunHolder(step="weekly-run", attempt=2), False),
         ]
     )
     def test_a_run_skips_a_project_while_another_run_holds_it(
-        self, _name: str, second_holder: str, second_skipped: bool
+        self, _name: str, second_holder: RunHolder, second_skipped: bool
     ) -> None:
         started = False
         second: list[SuggestionRun] = []
@@ -289,9 +291,19 @@ class TestSuggestMetricsForTeam(BaseTest):
             )
 
         first = self._run(_Drafter(), [self._shape(1, REVENUE)], during={"agent_runs": start_second_run})
-        next_week = self._run(_Drafter(), [self._shape(1, REVENUE)], holder="next-week-run")
+        next_week = self._run(_Drafter(), [self._shape(1, REVENUE)], holder=RunHolder(step="next-week-run", attempt=1))
 
         assert (first.skipped, second[0].skipped, next_week.skipped) == (False, second_skipped, False)
+
+    def test_an_attempt_that_ends_after_its_retry_took_over_leaves_the_reservation_to_the_retry(self) -> None:
+        def retry_takes_over() -> None:
+            # A retry after a heartbeat timeout reserves the project while the first attempt still runs.
+            metric_suggestions._reserve_run(self.team.id, RunHolder(step="weekly-run", attempt=2))
+
+        first = self._run(_Drafter(), [self._shape(1, REVENUE)], during={"agent_runs": retry_takes_over})
+        manual = self._run(_Drafter(), [self._shape(1, REVENUE)], holder=RunHolder(step="manual-run", attempt=1))
+
+        assert (first.skipped, manual.skipped) == (False, True)
 
     def test_a_dismissed_proposal_stays_out_after_a_later_run_redrafts_and_stores_it_again(self) -> None:
         shapes = [self._shape(1, REVENUE), self._shape(3, DURATION)]
@@ -347,6 +359,22 @@ class TestMetricSuggestionAPI(APIBaseTest):
         }
         samples = {digest: (sample_sql or {}).get(digest, "select count() from events") for digest in drafts}
         store_suggestions(self.team.id, drafts, list(proposals), samples)
+
+    def _deny_query_access(self) -> None:
+        self.organization.available_product_features = [
+            {"key": AvailableFeature.ACCESS_CONTROL, "name": AvailableFeature.ACCESS_CONTROL}
+        ]
+        self.organization.save(update_fields=["available_product_features"])
+        self.organization_membership.level = OrganizationMembership.Level.MEMBER
+        self.organization_membership.save(update_fields=["level"])
+        AccessControl.objects.create(
+            team=self.team,
+            resource="query",
+            resource_id=None,
+            organization_member=self.organization_membership,
+            access_level="none",
+        )
+        cache.clear()
 
     def _flags(self, *, ui: bool = True, listed: bool = True) -> Any:
         payload = {"organization_ids": [str(self.organization.id)] if listed else []}
@@ -418,19 +446,7 @@ class TestMetricSuggestionAPI(APIBaseTest):
     ) -> None:
         self.organization.is_ai_data_processing_approved = ai_approved
         if query_denied:
-            self.organization.available_product_features = [
-                {"key": AvailableFeature.ACCESS_CONTROL, "name": AvailableFeature.ACCESS_CONTROL}
-            ]
-            self.organization_membership.level = OrganizationMembership.Level.MEMBER
-            self.organization_membership.save(update_fields=["level"])
-            AccessControl.objects.create(
-                team=self.team,
-                resource="query",
-                resource_id=None,
-                organization_member=self.organization_membership,
-                access_level="none",
-            )
-            cache.clear()
+            self._deny_query_access()
         self.organization.save()
         ui_flag, compute_flags, temporal = self._flags(listed=listed)
 
@@ -451,16 +467,35 @@ class TestMetricSuggestionAPI(APIBaseTest):
         ui_flag, compute_flags, temporal = self._flags()
 
         with ui_flag, compute_flags, temporal:
-            first = self.client.post(url)
             self.temporal.start_workflow.side_effect = WorkflowAlreadyStartedError(
                 f"data-catalog-proposed-metrics-team-{self.team.id}", "data-catalog-proposed-metrics"
             )
-            second = self.client.post(url)
+            in_flight = self.client.post(url)
+            self.temporal.start_workflow.side_effect = None
+            # The refused start spent nothing, so it does not hold back this one.
+            started = self.client.post(url)
+            too_soon = self.client.post(url)
 
-        assert (first.status_code, second.status_code) == (status.HTTP_202_ACCEPTED, status.HTTP_409_CONFLICT)
-        [started, _refused] = self.temporal.start_workflow.await_args_list
-        assert started.args == ("data-catalog-proposed-metrics", ProposedMetricsInput(team_ids=[self.team.id]))
-        assert started.kwargs["id"] == f"data-catalog-proposed-metrics-team-{self.team.id}"
+        assert (in_flight.status_code, started.status_code, too_soon.status_code) == (
+            status.HTTP_409_CONFLICT,
+            status.HTTP_202_ACCEPTED,
+            status.HTTP_429_TOO_MANY_REQUESTS,
+        )
+        [_refused, accepted] = self.temporal.start_workflow.await_args_list
+        assert accepted.args == ("data-catalog-proposed-metrics", ProposedMetricsInput(team_ids=[self.team.id]))
+        assert accepted.kwargs["id"] == f"data-catalog-proposed-metrics-team-{self.team.id}"
+
+    def test_a_person_without_query_access_sees_no_suggestions_and_dismisses_none(self) -> None:
+        self._store(_proposal("paidRevenue"))
+        [suggestion] = suggested_metrics(self.team.id)
+        self._deny_query_access()
+
+        with patch(_UI_FLAG, return_value=True):
+            listed = self.client.get(self.url)
+            dismissed = self.client.post(f"{self.url}{suggestion.id}/dismiss/")
+
+        assert (listed.json(), dismissed.status_code) == ({"enabled": True, "results": []}, status.HTTP_404_NOT_FOUND)
+        assert [item.id for item in suggested_metrics(self.team.id)] == [suggestion.id]
 
     def test_dismiss_takes_the_suggestion_out_of_the_list(self) -> None:
         self._store(_proposal("paidRevenue"), _proposal("proSessionLength"))

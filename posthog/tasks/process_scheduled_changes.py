@@ -375,7 +375,12 @@ def process_scheduled_changes() -> None:
                     scheduled_change.failure_count += 1
 
                     # Determine if we will retry based on error type and failure count
-                    is_unrecoverable = is_unrecoverable_error(e)
+                    # A failed approved apply ends only this occurrence of a recurring schedule.
+                    # The retry finds the FAILED change request, skips it, and re-gates the next occurrence.
+                    ends_only_this_occurrence = scheduled_change.is_recurring and isinstance(
+                        e, (ApplyFailed, PreconditionFailed)
+                    )
+                    is_unrecoverable = is_unrecoverable_error(e) and not ends_only_this_occurrence
                     has_exceeded_max_retries = scheduled_change.failure_count >= MAX_RETRY_ATTEMPTS
                     will_retry = not is_unrecoverable and not has_exceeded_max_retries
 

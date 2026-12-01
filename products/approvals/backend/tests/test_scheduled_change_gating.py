@@ -1,6 +1,7 @@
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from posthog.test.base import APIBaseTest
 from unittest.mock import patch
@@ -25,6 +26,10 @@ from products.feature_flags.backend.models.feature_flag import FeatureFlag
 from products.feature_flags.backend.models.scheduled_change import ScheduledChange
 
 EMAIL_CONDITION = {"key": "email", "type": "person", "operator": "icontains", "value": "@example.com"}
+SALARY_CONDITION_PAYLOAD = {
+    "operation": "add_release_condition",
+    "value": {"groups": [{"properties": [{"key": "salary", "type": "person", "value": "100000", "operator": "gt"}]}]},
+}
 
 
 @patch("products.approvals.backend.decorators._is_approvals_enabled", return_value=True)
@@ -153,8 +158,7 @@ class TestScheduledChangeGating(APIBaseTest):
         cr.refresh_from_db()
         assert cr.state == ChangeRequestState.APPLIED
 
-    def test_approved_condition_on_a_property_the_requester_can_no_longer_read_is_not_retried(self, _mock_enabled):
-        self._update_policy()
+    def _restrict_salary_to_self(self) -> UUID:
         self.organization.available_product_features = [
             {"key": AvailableFeature.PROPERTY_ACCESS_CONTROL, "name": AvailableFeature.PROPERTY_ACCESS_CONTROL}
         ]
@@ -163,19 +167,18 @@ class TestScheduledChangeGating(APIBaseTest):
             team=self.team, name="salary", property_type="String", type=PropertyDefinition.Type.PERSON
         )
         create_property_access_control(team_id=self.team.pk, property_definition_id=salary.id, access_level="none")
-        member_rule = create_property_access_control(
+        return create_property_access_control(
             team_id=self.team.pk,
             property_definition_id=salary.id,
             access_level="read",
             organization_member_id=self.organization_membership.id,
         )
+
+    def test_approved_condition_on_a_property_the_requester_can_no_longer_read_is_not_retried(self, _mock_enabled):
+        self._update_policy()
+        member_rule = self._restrict_salary_to_self()
         flag = self._disabled_flag()
-        condition = {"key": "salary", "type": "person", "value": "100000", "operator": "gt"}
-        scheduled = self._schedule(
-            flag,
-            {"operation": "add_release_condition", "value": {"groups": [{"properties": [condition]}]}},
-            timezone.now() + timedelta(hours=1),
-        )
+        scheduled = self._schedule(flag, SALARY_CONDITION_PAYLOAD, timezone.now() + timedelta(hours=1))
         assert scheduled.change_request is not None
         ChangeRequestService(scheduled.change_request, self.user).approve()
         delete_property_access_control_rule(team_id=self.team.pk, property_access_control_id=member_rule)
@@ -477,6 +480,26 @@ class TestScheduledChangeGating(APIBaseTest):
         assert reloaded.change_request.state == ChangeRequestState.PENDING
         # No second CR minted for the flag — the schedule's own binding was reused.
         assert ChangeRequest.objects.filter(resource_id=str(flag.id)).count() == 1
+
+    def test_unchanged_payload_patch_by_an_editor_who_cannot_read_its_property_keeps_the_bound_cr(self, _mock_enabled):
+        self._update_policy()
+        member_rule = self._restrict_salary_to_self()
+        flag = self._disabled_flag()
+        scheduled = self._schedule(flag, SALARY_CONDITION_PAYLOAD, timezone.now() + timedelta(hours=1))
+        bound_cr = scheduled.change_request
+        assert bound_cr is not None
+        delete_property_access_control_rule(team_id=self.team.pk, property_access_control_id=member_rule)
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/scheduled_changes/{scheduled.id}/",
+            {"payload": SALARY_CONDITION_PAYLOAD},
+            format="json",
+        )
+
+        assert response.status_code == 200, response.content
+        bound_cr.refresh_from_db()
+        assert bound_cr.state == ChangeRequestState.PENDING
+        assert ScheduledChange.objects.get(id=scheduled.id).change_request_id == bound_cr.id
 
     def test_scheduled_variant_rollout_change_under_policy_is_gated(self, _mock_enabled):
         # update_variants writes into the flag's live multivariate filters. Unless the gate deep-copies
@@ -867,3 +890,37 @@ class TestScheduledChangeGating(APIBaseTest):
         # The stale change never applied.
         flag.refresh_from_db()
         assert flag.active is False
+
+    @parameterized.expand([("one_time", False), ("recurring", True)])
+    def test_failed_approved_apply_ends_only_a_one_time_schedule(self, _mock_enabled, _name: str, recurring: bool):
+        self._enable_policy()
+        flag = self._disabled_flag()
+        enable = {"operation": "update_status", "value": True}
+        scheduled = (
+            self._recurring_enable_schedule(flag, gated=True)
+            if recurring
+            else self._schedule(flag, enable, timezone.now() - timedelta(seconds=30))
+        )
+        approved_cr = scheduled.change_request
+        assert approved_cr is not None
+        ChangeRequestService(approved_cr, self.user).approve()
+        # An edit after approval moves the flag past the version the change request was approved against.
+        FeatureFlag.objects.filter(pk=flag.pk).update(version=(flag.version or 0) + 1)
+
+        process_scheduled_changes()
+        process_scheduled_changes()
+
+        scheduled.refresh_from_db()
+        failure = json.loads(scheduled.failure_reason or "{}")
+        assert failure["error_type"] == "PreconditionFailed"
+        assert FeatureFlag.objects.get(pk=flag.pk).active is False
+        if recurring:
+            assert failure["will_retry"] is True
+            assert scheduled.executed_at is None
+            assert scheduled.scheduled_at > timezone.now()
+            assert scheduled.change_request is not None
+            assert scheduled.change_request.id != approved_cr.id
+            assert scheduled.change_request.state == ChangeRequestState.PENDING
+        else:
+            assert failure["will_retry"] is False
+            assert scheduled.executed_at is not None

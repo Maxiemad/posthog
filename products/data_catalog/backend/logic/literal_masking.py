@@ -6,9 +6,9 @@ replaces each secret with a placeholder, so the prompts and the stored rows neve
 back.
 
 When a query names a field like a secret field anywhere, the masker masks every string literal and every number in
-that query, and drops its comments, because a secret can sit in a shape that no narrower rule finds. A query that names
-no such field keeps its other values: email addresses, IP addresses and ids go to the model and into the stored rows as
-they are.
+that query, and drops its comments, because a secret can sit in a shape that no narrower rule finds. Each value that a
+rule masks is masked in every other query of the run too. Other values, such as email addresses, IP addresses and ids,
+go to the model and into the stored rows as they are.
 """
 
 import re
@@ -39,22 +39,30 @@ your answer needs such a value, copy its placeholder exactly. Do not change a pl
 one."""
 
 # Raise this when the masker starts to mask more, so a run drafts again each measure that an older masker let through.
-MASKING_VERSION = 3
+MASKING_VERSION = 4
 
-# Field names are compared without case and without separators, so `apiKey`, `api_key` and `x-api-key` all match.
-_SECRET_FIELD_PARTS = (
-    "token",
-    "secret",
-    "password",
-    "passwd",
-    "passphrase",
-    "pwd",
-    "apikey",
-    "privatekey",
-    "credential",
-    "authorization",
-    "cookie",
+# A name names a secret field when its last word, or its last words joined, is one of these. Words split at each
+# separator and where a capital follows a lowercase letter, so `api_key`, `apiKey`, `x-api-key` and `access_token`
+# match. A plural or a count, such as `$ai_input_tokens` or `token_count`, does not match.
+_SECRET_NAMES = frozenset(
+    {
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "pwd",
+        "apikey",
+        "privatekey",
+        "credential",
+        "credentials",
+        "authorization",
+        "cookie",
+    }
 )
+_LONGEST_SECRET_NAME_WORDS = 2
+_NAME_WORD_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_NAME_WORD_SEPARATOR = re.compile(r"[^a-z0-9]+")
 # HogQL takes function names in any case, so the names are compared in lowercase.
 _COMPARISON_CALLS = frozenset(
     {
@@ -130,7 +138,7 @@ _HOGQL_STRING_LITERAL = re.compile(r"'(?:[^'\\]|\\.|'')*'")
 # The key of a `key=value` pair in a URL, a connection string or a comment names a field too.
 _PAIR_KEY = re.compile(r"([^\s=&#?;:'\"/(),\[\]]+)=(?!=)")
 _WORD = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
-_COMMENT = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
+_COMMENT = re.compile(r"--[^\n]*|//[^\n]*|#[^\n]*|/\*.*?\*/", re.DOTALL)
 _NUMBER = re.compile(r"(?<![\w$.])(?:0[xX][0-9A-Fa-f]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?![\w$])")
 
 
@@ -164,8 +172,11 @@ def _secret_spans(text: str, known: re.Pattern[str] | None = None) -> list[_Span
         found.extend(
             _Span(start=match.start(2), end=match.end(2))
             for match in _URL_PARAMETER_VALUE.finditer(text)
-            # A parameter named like a secret field holds a secret, also a short one, such as `?password=hunter22`.
-            if _looks_random(match.group(2)) or _names_a_secret([unquote(match.group(1)).lower()])
+            # A parameter named like a secret field holds a secret, also a short one, such as `?password=hunter22`. A
+            # percent-encoded value is decoded first, because `%` breaks the random shape of a token.
+            if _looks_random(match.group(2))
+            or _looks_random(unquote(match.group(2)))
+            or _names_a_secret([unquote(match.group(1))])
         )
     found.extend(
         _Span(start=match.start(), end=match.end()) for match in _TOKEN.finditer(text) if _looks_random(match.group(0))
@@ -178,7 +189,7 @@ def _secret_spans(text: str, known: re.Pattern[str] | None = None) -> list[_Span
 
 
 class _FieldNames(TraversingVisitor):
-    """The lowercase names of the fields that an expression reads, outside any subquery."""
+    """The names of the fields that an expression reads, outside any subquery."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -186,17 +197,17 @@ class _FieldNames(TraversingVisitor):
 
     def visit_field(self, node: ast.Field) -> None:
         if node.chain and isinstance(node.chain[-1], str):
-            self.names.add(node.chain[-1].lower())
+            self.names.add(node.chain[-1])
 
     def visit_array_access(self, node: ast.ArrayAccess) -> None:
         if isinstance(node.property, ast.Constant) and isinstance(node.property.value, str):
-            self.names.add(node.property.value.lower())
+            self.names.add(node.property.value)
         self.visit(node.array)
 
     def visit_call(self, node: ast.Call) -> None:
         if node.name.lower().startswith(_JSON_EXTRACT_PREFIX):
             self.names.update(
-                arg.value.lower() for arg in node.args if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                arg.value for arg in node.args if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
             )
         super().visit_call(node)
 
@@ -208,7 +219,8 @@ class _FieldNames(TraversingVisitor):
 
 
 class _AllFieldNames(TraversingVisitor):
-    """The lowercase names of every field that a query reads, in each path part and in each subquery."""
+    """The names of every field that a query reads, in each path part and in each subquery, and the constants that
+    are property keys."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -216,25 +228,28 @@ class _AllFieldNames(TraversingVisitor):
         self.keys: set[int] = set()
 
     def visit_field(self, node: ast.Field) -> None:
-        self.names.update(part.lower() for part in node.chain if isinstance(part, str))
+        self.names.update(part for part in node.chain if isinstance(part, str))
 
     def visit_array_access(self, node: ast.ArrayAccess) -> None:
         if isinstance(node.property, ast.Constant) and isinstance(node.property.value, str):
-            self.names.add(node.property.value.lower())
+            self.names.add(node.property.value)
             self.keys.add(id(node.property))
         super().visit_array_access(node)
 
     def visit_call(self, node: ast.Call) -> None:
         if node.name.lower().startswith(_JSON_EXTRACT_PREFIX):
+            # The last argument of a call with several can be a default value or a return type, which is not a key.
+            keys = {id(arg) for arg in (node.args[1:-1] if len(node.args) > 2 else node.args[1:])}
             for arg in node.args[1:]:
                 if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    self.names.add(arg.value.lower())
-                    self.keys.add(id(arg))
+                    self.names.add(arg.value)
+                    if id(arg) in keys:
+                        self.keys.add(id(arg))
         super().visit_call(node)
 
 
 def _pair_keys(texts: Iterable[str]) -> set[str]:
-    return {unquote(key).lower() for text in texts for key in _PAIR_KEY.findall(text)}
+    return {unquote(key) for text in texts for key in _PAIR_KEY.findall(text)}
 
 
 class _StringValues(TraversingVisitor):
@@ -266,8 +281,15 @@ class _StringValues(TraversingVisitor):
         return
 
 
+def _is_secret_name(name: str) -> bool:
+    words = [word for word in _NAME_WORD_SEPARATOR.split(_NAME_WORD_BOUNDARY.sub("_", name).lower()) if word]
+    return any(
+        "".join(words[-count:]) in _SECRET_NAMES for count in range(1, min(len(words), _LONGEST_SECRET_NAME_WORDS) + 1)
+    )
+
+
 def _names_a_secret(field_names: Iterable[str]) -> bool:
-    return any(part in re.sub(r"[^a-z0-9]", "", name) for name in field_names for part in _SECRET_FIELD_PARTS)
+    return any(_is_secret_name(name) for name in field_names)
 
 
 class _ComparedWithSecretFields(TraversingVisitor):
@@ -310,23 +332,25 @@ class _ComparedWithSecretFields(TraversingVisitor):
 
 
 class _StringConstants(TraversingVisitor):
-    """Each string constant of a query that sits on a quoted literal of the query text."""
+    """Each string constant of a query that sits on a quoted literal or on the text of a template string."""
 
     def __init__(self, sql: str) -> None:
         super().__init__()
         self._sql = sql
         self.constants: list[ast.Constant] = []
+        self.template_texts: set[int] = set()
 
     def visit_constant(self, node: ast.Constant) -> None:
-        # A constant that the parser builds from other syntax has no quoted literal of its own to replace.
-        if (
-            isinstance(node.value, str)
-            and node.start is not None
-            and node.end is not None
-            and self._sql[node.start : node.start + 1] == "'"
-            and self._sql[node.end - 1 : node.end] == "'"
-        ):
+        if not isinstance(node.value, str) or node.start is None or node.end is None:
+            return
+        before, after = self._sql[max(node.start - 2, 0) : node.start], self._sql[node.end : node.end + 1]
+        # The parser places a template string's text without its quotes, between `f'` or `}` and `'` or `{`. Any other
+        # constant without quotes comes from other syntax and has no literal of its own to replace.
+        if self._sql[node.start : node.start + 1] == "'" and self._sql[node.end - 1 : node.end] == "'":
             self.constants.append(node)
+        elif (before.lower() == "f'" or before.endswith("}")) and after in ("'", "{"):
+            self.constants.append(node)
+            self.template_texts.add(id(node))
 
 
 class LiteralMasker:
@@ -334,15 +358,13 @@ class LiteralMasker:
 
     def __init__(self) -> None:
         self._placeholders: dict[str, str] = {}
-        # The secrets that are masked wherever they appear. A value that only a query with a secret field holds is
-        # masked in that query alone, so a common value such as an event name stays visible in the other queries.
-        self._everywhere: set[str] = set()
 
     def mask_queries(self, queries: Sequence[str]) -> list[str | None]:
         """Each query with its secrets masked, or None for a query that does not parse.
 
-        A value that one query compares with a secret field is masked in every query of the call, so the order of the
-        queries does not change which values stay visible.
+        A secret that any rule finds in one query is masked in every query of the call, so the order of the queries
+        does not change which values stay visible. A common value, such as an event name, that a query with a secret
+        field holds is masked in the other queries too.
         """
         parsed: list[tuple[ast.SelectQuery | ast.SelectSetQuery, _AllFieldNames] | None] = []
         for sql in queries:
@@ -358,6 +380,10 @@ class LiteralMasker:
             compared.visit(node)
             for value in compared.values:
                 self._placeholder_for(value)
+        # A first pass collects the secrets of every query, and the second masks each query with all of them.
+        for sql, item in zip(queries, parsed):
+            if item is not None:
+                self._mask_query(sql, *item)
         return [
             None if item is None else self._mask_known(self._mask_query(sql, *item))
             for sql, item in zip(queries, parsed)
@@ -373,9 +399,7 @@ class LiteralMasker:
         # The text is not parsed, so each word outside the literals and each literal counts as a field name. That masks
         # more than the query rule, never less.
         every_literal = _names_a_secret(
-            [word.lower() for word in _WORD.findall(outside)]
-            + [match.group(0)[1:-1].lower() for match in literals]
-            + list(_pair_keys([text]))
+            _WORD.findall(outside) + [match.group(0)[1:-1] for match in literals] + list(_pair_keys([text]))
         )
         pieces: list[str] = []
         cursor = 0
@@ -391,18 +415,16 @@ class LiteralMasker:
         issued = set(self._placeholders.values())
         return [match.group(0) for match in _PLACEHOLDER_VARIANT.finditer(text) if match.group(0) not in issued]
 
-    def _placeholder_for(self, secret: str, *, everywhere: bool = True) -> str:
+    def _placeholder_for(self, secret: str) -> str:
         if secret not in self._placeholders:
             self._placeholders[secret] = f"__masked_secret_{len(self._placeholders) + 1}__"
-        if everywhere:
-            self._everywhere.add(secret)
         return self._placeholders[secret]
 
     def _mask_value(self, value: str, every_literal: bool = False) -> str:
         # An empty value or a bare wildcard holds no secret, and its placeholder would hide what the query tests.
         if every_literal and value.strip("% "):
-            return self._placeholder_for(value, everywhere=False)
-        if value in self._everywhere:
+            return self._placeholder_for(value)
+        if value in self._placeholders:
             return self._placeholders[value]
         core = value.strip("%")
         if _looks_random(core):
@@ -411,7 +433,7 @@ class LiteralMasker:
 
     def _known_secrets(self) -> re.Pattern[str] | None:
         secrets = sorted(
-            (secret for secret in self._everywhere if len(secret) >= _KNOWN_SECRET_MIN_CHARS), key=len, reverse=True
+            (secret for secret in self._placeholders if len(secret) >= _KNOWN_SECRET_MIN_CHARS), key=len, reverse=True
         )
         if not secrets:
             return None
@@ -441,7 +463,7 @@ class LiteralMasker:
             return self._mask_spans(text)
         text = self._mask_spans(_COMMENT.sub("", text))
         # A bare placeholder parses wherever a number does, such as after LIMIT or INTERVAL, and a quoted one does not.
-        return _NUMBER.sub(lambda match: self._placeholder_for(match.group(0), everywhere=False), text)
+        return _NUMBER.sub(lambda match: self._placeholder_for(match.group(0)), text)
 
     def _mask_literal(self, literal: str, every_literal: bool = False) -> str:
         try:
@@ -450,10 +472,16 @@ class LiteralMasker:
             constant = None
         if not isinstance(constant, ast.Constant) or not isinstance(constant.value, str):
             if every_literal:
-                return escape_hogql_string(self._placeholder_for(literal, everywhere=False))
+                return escape_hogql_string(self._placeholder_for(literal))
             return self._mask_spans(literal)
         masked = self._mask_value(constant.value, every_literal)
         return literal if masked == constant.value else escape_hogql_string(masked)
+
+    def _mask_template_text(self, value: str, text: str, mask_all: bool) -> str:
+        """The text of a template string with its secrets masked. A placeholder needs no escape inside the quotes."""
+        if (mask_all and value.strip("% ")) or value in self._placeholders:
+            return self._placeholder_for(value)
+        return self._mask_spans(text)
 
     def _mask_query(self, sql: str, node: ast.SelectQuery | ast.SelectSetQuery, fields: _AllFieldNames) -> str:
         constants = _StringConstants(sql)
@@ -470,8 +498,12 @@ class LiteralMasker:
             # Comments and quoted identifiers sit between the literals, and they can hold a secret too.
             pieces.append(self._mask_between(sql[cursor:start], every_literal))
             # A property key names the field, so it stays, and the draft can still read the field.
-            masked = self._mask_value(constant.value, every_literal and id(constant) not in fields.keys)
-            pieces.append(sql[start:end] if masked == constant.value else escape_hogql_string(masked))
+            mask_all = every_literal and id(constant) not in fields.keys
+            if id(constant) in constants.template_texts:
+                pieces.append(self._mask_template_text(constant.value, sql[start:end], mask_all))
+            else:
+                masked = self._mask_value(constant.value, mask_all)
+                pieces.append(sql[start:end] if masked == constant.value else escape_hogql_string(masked))
             cursor = end
         pieces.append(self._mask_between(sql[cursor:], every_literal))
         return "".join(pieces)

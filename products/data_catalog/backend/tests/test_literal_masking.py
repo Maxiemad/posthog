@@ -153,6 +153,48 @@ class TestLiteralMasking(SimpleTestCase):
                 None,
             ),
             (
+                "a_secret_name_at_the_end_of_a_camel_case_name",
+                "properties.accessToken = 'shortish'",
+                "properties.accessToken = '__masked_secret_1__'",
+            ),
+            (
+                "a_plural_secret_name",
+                "properties.credentials = 'shortish'",
+                "properties.credentials = '__masked_secret_1__'",
+            ),
+            (
+                "token_counts_are_not_secret_fields",
+                "event = '$ai_generation' AND properties.$ai_input_tokens > 100 AND properties.$ai_output_tokens > 5 "
+                "AND properties.input_tokens > 1 AND properties.prompt_tokens > 2 AND properties.token_count > 3",
+                None,
+            ),
+            (
+                "a_slash_comment_after_a_secret_field",
+                "properties.password != '' // staging password: hunter22",
+                "properties.password != '' ",
+            ),
+            (
+                "a_hash_comment_after_a_secret_field",
+                "properties.password != '' # staging password: hunter22",
+                "properties.password != '' ",
+            ),
+            (
+                "a_template_string_compared_with_a_secret_field",
+                "properties.password = f'hunter\\'s-pass'",
+                "properties.password = f'__masked_secret_1__'",
+            ),
+            (
+                "a_default_value_of_a_json_extract_call",
+                "JSONExtractString(properties, 'api_key', 'hunter22') != ''",
+                "JSONExtractString(properties, 'api_key', '__masked_secret_1__') != ''",
+            ),
+            (
+                "a_percent_encoded_random_url_parameter",
+                "properties.url = 'https://example.com/r?q=%70%30%51%31%72%32%53%33%74%34%55%35%76%36%57%37%78%38%59%39"
+                "%70%30%51%31'",
+                "properties.url = 'https://example.com/r?q=__masked_secret_1__'",
+            ),
+            (
                 "other_values_and_numbers_stay",
                 "event = 'checkout_v2_step3_completed_for_web' AND properties.project = 'phc_FakePublicToken0123456789' "
                 "AND timestamp > '2026-01-01T00:00:00.000Z' AND properties.amount > 100",
@@ -188,6 +230,23 @@ class TestLiteralMasking(SimpleTestCase):
         )
         assert measure == "count() on events where properties.api_key = '__masked_secret_1__'"
         assert numeric_measure == "count() on events where properties.token = __masked_secret_4__"
+
+    def test_a_value_that_the_whole_query_rule_masks_is_masked_in_every_query_of_the_run(self) -> None:
+        masker = LiteralMasker()
+
+        neutral, secret = masker.mask_queries(
+            [
+                EVENTS + "properties.query LIKE '%hunter22%' AND properties.tries > 9876",
+                EVENTS + "properties.pwd != '' AND properties.query LIKE '%hunter22%' AND properties.tries > 9876",
+            ]
+        )
+
+        assert (
+            neutral == EVENTS + "properties.query LIKE '__masked_secret_1__' AND properties.tries > __masked_secret_2__"
+        )
+        assert secret == EVENTS + (
+            "properties.pwd != '' AND properties.query LIKE '__masked_secret_1__' AND properties.tries > __masked_secret_2__"
+        )
 
     @parameterized.expand(
         [

@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -8,11 +9,17 @@ from django.utils import timezone
 
 from parameterized import parameterized
 
+from posthog.constants import AvailableFeature
 from posthog.models import User
 from posthog.tasks.process_scheduled_changes import process_scheduled_changes
 
+from products.access_control.backend.facade.testing import (
+    create_property_access_control,
+    delete_property_access_control_rule,
+)
 from products.approvals.backend.models import ApprovalPolicy, ChangeRequest, ChangeRequestState, ValidationStatus
 from products.approvals.backend.services import ChangeRequestService
+from products.event_definitions.backend.models import PropertyDefinition
 from products.experiments.backend.facade.testing import create_experiment
 from products.feature_flags.backend.models.feature_flag import FeatureFlag
 from products.feature_flags.backend.models.scheduled_change import ScheduledChange
@@ -186,6 +193,43 @@ class TestScheduledChangeGating(APIBaseTest):
         assert scheduled.executed_at is not None
         scheduled.change_request.refresh_from_db()
         assert scheduled.change_request.state == ChangeRequestState.EXPIRED
+
+    def test_approved_condition_on_a_property_the_requester_can_no_longer_read_is_not_retried(self, _mock_enabled):
+        self._update_policy()
+        self.organization.available_product_features = [
+            {"key": AvailableFeature.PROPERTY_ACCESS_CONTROL, "name": AvailableFeature.PROPERTY_ACCESS_CONTROL}
+        ]
+        self.organization.save()
+        salary = PropertyDefinition.objects.create(
+            team=self.team, name="salary", property_type="String", type=PropertyDefinition.Type.PERSON
+        )
+        create_property_access_control(team_id=self.team.pk, property_definition_id=salary.id, access_level="none")
+        member_rule = create_property_access_control(
+            team_id=self.team.pk,
+            property_definition_id=salary.id,
+            access_level="read",
+            organization_member_id=self.organization_membership.id,
+        )
+        flag = self._disabled_flag()
+        condition = {"key": "salary", "type": "person", "value": "100000", "operator": "gt"}
+        scheduled = self._schedule(
+            flag,
+            {"operation": "add_release_condition", "value": {"groups": [{"properties": [condition]}]}},
+            timezone.now() + timedelta(hours=1),
+        )
+        assert scheduled.change_request is not None
+        ChangeRequestService(scheduled.change_request, self.user).approve()
+        delete_property_access_control_rule(team_id=self.team.pk, property_access_control_id=member_rule)
+        scheduled.scheduled_at = timezone.now() - timedelta(seconds=30)
+        scheduled.save()
+
+        process_scheduled_changes()
+
+        flag.refresh_from_db()
+        assert len(flag.filters["groups"]) == 1
+        scheduled.refresh_from_db()
+        assert scheduled.executed_at is not None
+        assert json.loads(scheduled.failure_reason or "{}")["will_retry"] is False
 
     def test_pending_cr_past_window_is_expired_and_change_skipped(self, _mock_enabled):
         self._enable_policy()

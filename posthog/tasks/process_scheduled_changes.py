@@ -20,7 +20,7 @@ from posthog.exceptions_capture import capture_exception
 from posthog.models.team.team import DEPRECATED_ATTRS
 from posthog.query_creator_access import CreatorLeftOrganizationError, creator_access_revoked
 
-from products.approvals.backend.exceptions import ApprovalRequired
+from products.approvals.backend.exceptions import ApplyFailed, ApprovalRequired, PreconditionFailed
 from products.approvals.backend.scheduled_changes import (
     apply_gated_scheduled_change,
     expire_bound_change_request,
@@ -82,6 +82,9 @@ def is_unrecoverable_error(exception: Exception) -> bool:
     # Exception types that indicate permanent failures
     unrecoverable_types = (
         CreatorLeftOrganizationError,
+        # apply_change_request marks the change request FAILED before raising these, so it never applies again.
+        ApplyFailed,
+        PreconditionFailed,
         ValidationError,
         ObjectDoesNotExist,
         IntegrityError,

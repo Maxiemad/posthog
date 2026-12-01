@@ -84,7 +84,7 @@ describe('featureFlagLogic', () => {
 
             const reportingReads = jest
                 .mocked(posthog.getFeatureFlagResult)
-                .mock.calls.filter((args) => args.length === 1)
+                .mock.calls.filter(([, options]) => options === undefined)
             expect(reportingReads).toEqual([[flag], [flag]])
             expect(posthog.capture).not.toHaveBeenCalledWith('$feature_flag_called', expect.anything())
         })

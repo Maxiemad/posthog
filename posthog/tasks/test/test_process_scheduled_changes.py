@@ -566,10 +566,8 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         self.assertEqual(failure_data["retry_count"], 1)
         self.assertEqual(failure_data["error_classification"], "recoverable")
 
-    @parameterized.expand([("scheduler_left_organization", True), ("scheduler_deleted", False)])
-    def test_change_from_a_scheduler_who_is_gone_is_refused_for_good(
-        self, _name: str, scheduler_left_organization: bool
-    ) -> None:
+    @parameterized.expand([("left_organization",), ("deleted",), ("deactivated",)])
+    def test_change_from_a_scheduler_who_is_gone_is_refused_for_good(self, how_gone: str) -> None:
         feature_flag = FeatureFlag.objects.create(
             key="flag-from-gone-scheduler", active=False, team=self.team, created_by=self.user
         )
@@ -582,10 +580,13 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
             scheduled_at=datetime.now(UTC) - timedelta(seconds=30),
             created_by=scheduler,
         )
-        if scheduler_left_organization:
+        if how_gone == "left_organization":
             self.organization.memberships.filter(user=scheduler).delete()
-        else:
+        elif how_gone == "deleted":
             scheduler.delete()
+        else:
+            scheduler.is_active = False
+            scheduler.save()
 
         with patch("posthog.tasks.process_scheduled_changes.capture_exception") as mock_capture:
             process_scheduled_changes()
@@ -595,7 +596,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         scheduled_change.refresh_from_db()
         self.assertIsNotNone(scheduled_change.executed_at)
         failure = json.loads(cast(str, scheduled_change.failure_reason))
-        self.assertIn("no longer a member of this organization", failure["error"])
+        self.assertIn("no longer in the organization", failure["error"])
         self.assertFalse(failure["will_retry"])
         mock_capture.assert_not_called()
 

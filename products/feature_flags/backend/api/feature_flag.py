@@ -3068,8 +3068,8 @@ class FeatureFlagSerializer(
         try:
             restrictions = get_restricted_properties_with_group_type_index_for_team(user=user, team_id=team_id)
         except UserNotOrganizationMemberError:
-            # A scheduled change fires as the person who scheduled it, who may have left the organization since.
-            # Their own rules no longer resolve, and nobody else's rules stand in for them.
+            # A write on behalf of someone who left the organization has no rules of their own to check.
+            # Nobody else's rules stand in for them.
             raise serializers.ValidationError(
                 "The person who made this change is no longer a member of this organization, "
                 "so the properties its release conditions use can't be checked.",

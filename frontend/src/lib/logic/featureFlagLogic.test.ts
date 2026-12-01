@@ -89,6 +89,54 @@ describe('featureFlagLogic', () => {
             expect(posthog.capture).not.toHaveBeenCalledWith('$feature_flag_called', expect.anything())
         })
 
+        it('reports an app value of false for a flag posthog-js does not know', () => {
+            const flag = 'flag-called-unknown-to-posthog-js' as FeatureFlagKey
+            jest.mocked(posthog.getFeatureFlagResult).mockReturnValue(undefined)
+            initKeaTests()
+            const logic = featureFlagLogic()
+            logic.mount()
+            logic.actions.setFeatureFlags([flag], { [flag]: false })
+
+            expect(logic.values.featureFlags[flag]).toBe(false)
+
+            expect(posthog.getFeatureFlagResult).not.toHaveBeenCalledWith(flag)
+            expect(posthog.capture).toHaveBeenCalledWith(
+                '$feature_flag_called',
+                expect.objectContaining({ $feature_flag: flag, $feature_flag_response: false })
+            )
+        })
+
+        it('leaves an overridden flag to posthog-js once a flag load makes their values match', () => {
+            const flag = 'flag-called-persisted' as FeatureFlagKey
+            window.POSTHOG_APP_CONTEXT = { persisted_feature_flags: [flag] } as unknown as AppContext
+            jest.mocked(posthog.getFeatureFlagResult).mockReturnValue({
+                key: flag,
+                enabled: false,
+                variant: undefined,
+                payload: undefined,
+            })
+            initKeaTests()
+            const logic = featureFlagLogic()
+            logic.mount()
+            logic.actions.setFeatureFlags([], {})
+            expect(logic.values.featureFlags[flag]).toBe(true)
+            expect(posthog.capture).toHaveBeenCalledWith(
+                '$feature_flag_called',
+                expect.objectContaining({ $feature_flag: flag, $feature_flag_response: true })
+            )
+
+            jest.mocked(posthog.getFeatureFlagResult).mockReturnValue({
+                key: flag,
+                enabled: true,
+                variant: undefined,
+                payload: undefined,
+            })
+            logic.actions.setFeatureFlags([flag], { [flag]: true })
+            expect(logic.values.featureFlags[flag]).toBe(true)
+
+            expect(posthog.getFeatureFlagResult).toHaveBeenLastCalledWith(flag)
+        })
+
         it('reports the value of a flag the app overrides, with the flag details', () => {
             const flag = FEATURE_FLAGS.PHAI_SANDBOX_MODE
             window.POSTHOG_APP_CONTEXT = { posthog_ai_access: false } as AppContext

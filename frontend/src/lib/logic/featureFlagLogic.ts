@@ -24,21 +24,25 @@ export function areClientFeatureFlagsHonored(preflight: Pick<PreflightStatus, 'c
 export const FEATURE_PREVIEW_SELF_HOSTED_DISABLED_REASON =
     'This toggle has no effect on self-hosted instances. Feature previews here are controlled by the PERSISTED_FEATURE_FLAGS environment variable.'
 
-// posthog-js dedups the reads it reports. This guard keeps the proxy from calling posthog-js on every read.
-// It resets on every flag load, because a load can bring experiment metadata that makes posthog-js report the same value again.
-let lastSdkReadResponseByFlag: Record<string, string | boolean> = {}
+// Each flag value is compared with posthog-js once per flag load, because a load can bring experiment metadata
+// that makes posthog-js report the same value again. posthog-js dedups the reads it reports.
+let lastCheckedResponseByFlag: Record<string, string | boolean> = {}
 const lastHandBuiltResponseByFlag: Record<string, string | boolean> = {}
 function notifyFlagIfNeeded(flag: string, flagState: string | boolean | undefined): void {
     const response = flagState ?? false
-    if (lastSdkReadResponseByFlag[flag] === response || lastHandBuiltResponseByFlag[flag] === response) {
+    if (lastCheckedResponseByFlag[flag] === response) {
         return
     }
+    lastCheckedResponseByFlag[flag] = response
 
+    // posthog-js returns no result for a flag it doesn't know, which must not match an app value of false.
     const sdkResult = posthog.getFeatureFlagResult(flag, { send_event: false })
-    if ((sdkResult?.variant ?? sdkResult?.enabled ?? false) === response) {
-        lastSdkReadResponseByFlag[flag] = response
+    if ((sdkResult?.variant ?? sdkResult?.enabled) === flagState) {
         // This read makes posthog-js send `$feature_flag_called` with the flag details.
         posthog.getFeatureFlagResult(flag)
+        return
+    }
+    if (lastHandBuiltResponseByFlag[flag] === response) {
         return
     }
     lastHandBuiltResponseByFlag[flag] = response
@@ -78,7 +82,7 @@ export function revokePostHogAIAccess(): void {
 let cachedFlagsProxy: FeatureFlagsSet | null = null
 
 function spyOnFeatureFlags(featureFlags: FeatureFlagsSet): FeatureFlagsSet {
-    lastSdkReadResponseByFlag = {}
+    lastCheckedResponseByFlag = {}
     const appContext = getAppContext()
     const persistedFlags = getPersistedFeatureFlags(appContext)
     const availableFlags =

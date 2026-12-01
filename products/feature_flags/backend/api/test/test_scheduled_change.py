@@ -840,25 +840,25 @@ class TestScheduledChangeRestrictedProperties(APIBaseTest):
             )
         else:
             scheduler = User.objects.create_and_join(self.organization, "scheduler@example.com", "password123")
+            later = (scheduled_at + timedelta(days=1)).isoformat()
+            stored_payload, edit = {
+                "replace_payload": (
+                    {"operation": "update_status", "value": True},
+                    {"payload": self.RESTRICTED_PAYLOAD},
+                ),
+                "retime": (self.RESTRICTED_PAYLOAD, {"scheduled_at": later}),
+                "retime_echoing_payload": (
+                    self.RESTRICTED_PAYLOAD,
+                    {"scheduled_at": later, "payload": self.RESTRICTED_PAYLOAD},
+                ),
+            }[action]
             schedule = ScheduledChange.objects.create(
                 team=self.team,
                 record_id=str(flag.id),
                 model_name="FeatureFlag",
-                payload=self.RESTRICTED_PAYLOAD
-                if action in ("retime", "retime_echoing_payload")
-                else {"operation": "update_status", "value": True},
+                payload=stored_payload,
                 scheduled_at=scheduled_at,
                 created_by=scheduler,
-            )
-            edit = (
-                {"scheduled_at": (scheduled_at + timedelta(days=1)).isoformat()}
-                if action == "retime"
-                else {
-                    "scheduled_at": (scheduled_at + timedelta(days=1)).isoformat(),
-                    "payload": self.RESTRICTED_PAYLOAD,
-                }
-                if action == "retime_echoing_payload"
-                else {"payload": self.RESTRICTED_PAYLOAD}
             )
             response = self.client.patch(f"{url}{schedule.id}/", edit, format="json")
 

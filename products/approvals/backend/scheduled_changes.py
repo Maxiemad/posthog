@@ -271,6 +271,19 @@ def _expire_change_request(change_request: ChangeRequest, scheduled_change: "Sch
     transaction.on_commit(_notify)
 
 
+def _lock_bound_change_request(scheduled_change: "ScheduledChange") -> ChangeRequest:
+    # Re-fetch under a row lock rather than trusting the prefetched copy. The sweep locks only the
+    # ScheduledChange rows (select_for_update(of=("self",))), so a concurrent approve() that flips
+    # this CR PENDING→APPROVED between the sweep's SELECT and this lookup would otherwise be read as
+    # still-PENDING and wrongly expired — dropping a valid approval. Locking blocks until any
+    # in-flight approve() commits and reads its result (approve() takes the same CR lock first).
+    # Scope to the schedule's team: the bound CR always shares its team, and it keeps the lookup
+    # tenant-isolated (idor-lookup-without-team).
+    return ChangeRequest.objects.select_for_update().get(
+        pk=scheduled_change.change_request_id, team_id=scheduled_change.team_id
+    )
+
+
 def expire_bound_change_request(scheduled_change: "ScheduledChange", reason: str) -> None:
     """Expire the pending or approved change request bound to a schedule that will never fire.
 
@@ -279,9 +292,7 @@ def expire_bound_change_request(scheduled_change: "ScheduledChange", reason: str
     """
     if scheduled_change.change_request_id is None:
         return
-    change_request = ChangeRequest.objects.select_for_update().get(
-        pk=scheduled_change.change_request_id, team_id=scheduled_change.team_id
-    )
+    change_request = _lock_bound_change_request(scheduled_change)
     if change_request.state in (ChangeRequestState.PENDING, ChangeRequestState.APPROVED):
         _expire_change_request(change_request, scheduled_change, reason)
 
@@ -314,16 +325,7 @@ def apply_gated_scheduled_change(scheduled_change: "ScheduledChange", flag: "Fea
     if scheduled_change.change_request_id is None:
         return not _unbound_change_is_now_gated(scheduled_change, flag)
 
-    # Re-fetch under a row lock rather than trusting the prefetched copy. The sweep locks only the
-    # ScheduledChange rows (select_for_update(of=("self",))), so a concurrent approve() that flips
-    # this CR PENDING→APPROVED between the sweep's SELECT and here would otherwise be read as
-    # still-PENDING and wrongly expired below — dropping a valid approval. Locking blocks until any
-    # in-flight approve() commits and reads its result (approve() takes the same CR lock first).
-    # Scope to the schedule's team: the bound CR always shares its team, and it keeps the lookup
-    # tenant-isolated (idor-lookup-without-team).
-    change_request = ChangeRequest.objects.select_for_update().get(
-        pk=scheduled_change.change_request_id, team_id=scheduled_change.team_id
-    )
+    change_request = _lock_bound_change_request(scheduled_change)
 
     if (
         change_request.state == ChangeRequestState.APPROVED

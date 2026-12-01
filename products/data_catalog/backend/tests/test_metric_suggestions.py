@@ -10,6 +10,7 @@ from posthog.test.base import APIBaseTest, BaseTest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from django.core.cache import cache
+from django.test import override_settings
 
 from asgiref.sync import async_to_sync, sync_to_async
 from parameterized import parameterized
@@ -343,6 +344,16 @@ def _proposal(name: str, charts: list[ChartSource] | None = None) -> ProposedMet
     )
 
 
+@contextmanager
+def _compute_list(payload: object) -> Iterator[None]:
+    # Only cloud defines the compute flag, so the list is empty anywhere else.
+    with (
+        override_settings(CLOUD_DEPLOYMENT="US"),
+        patch(_COMPUTE_FLAGS, return_value=SimpleNamespace(get_flag_payload=lambda _key: payload)),
+    ):
+        yield
+
+
 class TestMetricSuggestionAPI(APIBaseTest):
     def setUp(self) -> None:
         super().setUp()
@@ -380,7 +391,7 @@ class TestMetricSuggestionAPI(APIBaseTest):
         payload = {"organization_ids": [str(self.organization.id)] if listed else []}
         return (
             patch(_UI_FLAG, return_value=ui),
-            patch(_COMPUTE_FLAGS, return_value=SimpleNamespace(get_flag_payload=lambda _key: payload)),
+            _compute_list(payload),
             patch(f"{_SUGGESTIONS}.sync_connect", return_value=self.temporal),
         )
 

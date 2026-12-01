@@ -916,6 +916,7 @@ class TestScheduledChangeGating(APIBaseTest):
         assert FeatureFlag.objects.get(pk=flag.pk).active is False
         if recurring:
             assert failure["will_retry"] is True
+            assert scheduled.failure_count == 0
             assert scheduled.executed_at is None
             assert scheduled.scheduled_at > timezone.now()
             assert scheduled.change_request is not None

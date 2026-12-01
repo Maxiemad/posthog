@@ -9,15 +9,20 @@ from uuid import uuid4
 from posthog.test.base import APIBaseTest, BaseTest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from django.core.cache import cache
+
 from asgiref.sync import async_to_sync, sync_to_async
 from parameterized import parameterized
 from rest_framework import status
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
+from posthog.constants import AvailableFeature
 from posthog.models import Organization, Team, User
 from posthog.models.oauth import OAuthApplication
+from posthog.models.organization import OrganizationMembership
 from posthog.temporal.oauth import SIGNALS_APP_CLIENT_ID_DEV
 
+from products.access_control.backend.models.access_control import AccessControl
 from products.data_catalog.backend.facade.contracts import AgentSource, ChartSource, ProposedMetric
 from products.data_catalog.backend.logic import metric_suggestions, usage_uncovered
 from products.data_catalog.backend.logic.agent_query_log import AgentRun
@@ -401,11 +406,31 @@ class TestMetricSuggestionAPI(APIBaseTest):
             for item in response.json()["results"]
         } == expected
 
-    @parameterized.expand([("no_ai_consent", False, True), ("not_in_the_rollout", True, False)])
+    @parameterized.expand(
+        [
+            ("no_ai_consent", False, True, False),
+            ("not_in_the_rollout", True, False, False),
+            ("no_query_access", True, True, True),
+        ]
+    )
     def test_refresh_refuses_an_ineligible_project_and_starts_nothing(
-        self, _name: str, ai_approved: bool, listed: bool
+        self, _name: str, ai_approved: bool, listed: bool, query_denied: bool
     ) -> None:
         self.organization.is_ai_data_processing_approved = ai_approved
+        if query_denied:
+            self.organization.available_product_features = [
+                {"key": AvailableFeature.ACCESS_CONTROL, "name": AvailableFeature.ACCESS_CONTROL}
+            ]
+            self.organization_membership.level = OrganizationMembership.Level.MEMBER
+            self.organization_membership.save(update_fields=["level"])
+            AccessControl.objects.create(
+                team=self.team,
+                resource="query",
+                resource_id=None,
+                organization_member=self.organization_membership,
+                access_level="none",
+            )
+            cache.clear()
         self.organization.save()
         ui_flag, compute_flags, temporal = self._flags(listed=listed)
 

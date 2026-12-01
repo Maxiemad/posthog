@@ -33,6 +33,7 @@ from posthog.api.utils import action
 from posthog.event_usage import get_request_analytics_properties
 from posthog.helpers.full_text_search import build_search_vector
 from posthog.models import Team, User
+from posthog.permissions import request_subject
 from posthog.rate_limit import (
     ClickHouseBurstRateThrottle,
     ClickHouseSustainedRateThrottle,
@@ -42,6 +43,10 @@ from posthog.rate_limit import (
     MetricWriteBurstRateThrottle,
     MetricWriteSustainedRateThrottle,
 )
+
+from products.authorization.backend.facade import api as authorization
+from products.authorization.backend.facade.contracts import Resource
+from products.authorization.backend.facade.enums import Action, ResourceType
 
 from ..facade import api
 from ..facade.enums import HOGQL_DEFINITION_KIND, INSIGHT_DEFINITION_KINDS, NODE_DEFINITION_KINDS
@@ -748,7 +753,11 @@ class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
         self._require_enabled(request)
         # The run reads the project's query log. Session users carry no scopes, and AccessControlPermission
         # checks only the data_catalog resource, so check query RBAC here.
-        if not self.user_access_control.check_access_level_for_resource("query", "viewer"):
+        if not authorization.check(
+            resource=Resource(type=ResourceType.QUERY, project_id=self.team.pk),
+            action=Action.VIEW,
+            subject=request_subject(request),
+        ):
             raise PermissionDenied("You need query access to refresh suggested metrics.")
         try:
             api.start_proposed_metrics_run(self.team_id, cast(User, request.user).id)

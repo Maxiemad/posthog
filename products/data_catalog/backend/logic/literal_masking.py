@@ -11,6 +11,7 @@ they are.
 
 import re
 from collections.abc import Iterable, Sequence
+from urllib.parse import unquote
 
 from posthog.hogql import ast
 from posthog.hogql.errors import BaseHogQLError
@@ -114,7 +115,7 @@ _EMAIL = re.compile(
 )
 _UUID = re.compile(r"(?<![0-9A-Fa-f-])[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}(?![0-9A-Fa-f-])")
 # The key leaves out `?`, so a long run of `?` costs one scan and not one scan for each `?`.
-_URL_PARAMETER_VALUE = re.compile(r"(?<=[?&])[^=&#?\s]+=([^&#\s]+)")
+_URL_PARAMETER_VALUE = re.compile(r"(?<=[?&])([^=&#?\s]+)=([^&#\s]+)")
 # A random string is long, has no space, and has letters and digits mixed: a letter touches a digit at least this many
 # times. Event names, property values and dates touch a digit a few times at most.
 _RANDOM_MIN_CHARS = 24
@@ -154,9 +155,10 @@ def _secret_spans(text: str, known: re.Pattern[str] | None = None) -> list[_Span
         found.extend(_Span(start=match.start(), end=match.end()) for match in known.finditer(text))
     if "://" in text:
         found.extend(
-            _Span(start=match.start(1), end=match.end(1))
+            _Span(start=match.start(2), end=match.end(2))
             for match in _URL_PARAMETER_VALUE.finditer(text)
-            if _looks_random(match.group(1))
+            # A parameter named like a secret field holds a secret, also a short one, such as `?password=hunter22`.
+            if _looks_random(match.group(2)) or _names_a_secret([unquote(match.group(1)).lower()])
         )
     found.extend(
         _Span(start=match.start(), end=match.end()) for match in _TOKEN.finditer(text) if _looks_random(match.group(0))

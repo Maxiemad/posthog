@@ -60,6 +60,11 @@ class TestLiteralMasking(SimpleTestCase):
                 "AND event = 'purchase' -- and __masked_secret_1__",
             ),
             (
+                "a_url_parameter_named_like_a_secret_field",
+                "properties.url = 'https://example.com/login?user=ann&password=hunter22'",
+                "properties.url = 'https://example.com/login?user=ann&password=__masked_secret_1__'",
+            ),
+            (
                 "a_known_secret_repeated_in_a_longer_value_and_in_a_comment",
                 "properties.password = 'hunter22' AND properties.header = 'Bearer hunter22' -- staging: hunter22",
                 "properties.password = '__masked_secret_1__' AND properties.header = 'Bearer __masked_secret_1__' "

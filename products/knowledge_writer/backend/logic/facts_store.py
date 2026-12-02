@@ -84,6 +84,12 @@ class FactsPushRefused(Exception):
 
 
 @frozen
+class FactsLocation:
+    repository: str
+    branch: str
+
+
+@frozen
 class AvailableFacts:
     product_slug: str
     base_sha: str
@@ -119,10 +125,10 @@ def read_available_facts(
 ) -> AvailableFacts | None:
     if source.repository is None or source.commit_sha is None:
         return None
-    facts_repository, facts_branch = facts_location(writer)
-    base_sha = facts_branch_head(facts_github, facts_repository, facts_branch)
-    tree_paths = facts_tree_paths(facts_github, facts_repository, base_sha)
-    products = registered_products(facts_github, facts_repository, base_sha, tree_paths)
+    location = facts_location(writer)
+    base_sha = facts_branch_head(facts_github, location.repository, location.branch)
+    tree_paths = facts_tree_paths(facts_github, location.repository, base_sha)
+    products = registered_products(facts_github, location.repository, base_sha, tree_paths)
     matches = [product for product in products if product.slug == source.product]
     if source.product is None:
         changed_paths = changed_source_paths(source_github, source.repository, source.commit_sha)
@@ -136,17 +142,17 @@ def read_available_facts(
     if len(matches) > 1:
         raise FactsUnavailable(f"more than one product covers the change: {[match.slug for match in matches]}")
     product = matches[0]
-    read_register(facts_github, facts_repository, base_sha, tree_paths, product)
+    read_register(facts_github, location.repository, base_sha, tree_paths, product)
     return AvailableFacts(product_slug=product.slug, base_sha=base_sha)
 
 
 def readable_registers(writer: WriterSettings, facts_github: GitHubIntegration) -> Iterator[FactsRegister]:
-    facts_repository, facts_branch = facts_location(writer)
-    base_sha = facts_branch_head(facts_github, facts_repository, facts_branch)
-    tree_paths = facts_tree_paths(facts_github, facts_repository, base_sha)
-    for product in registered_products(facts_github, facts_repository, base_sha, tree_paths):
+    location = facts_location(writer)
+    base_sha = facts_branch_head(facts_github, location.repository, location.branch)
+    tree_paths = facts_tree_paths(facts_github, location.repository, base_sha)
+    for product in registered_products(facts_github, location.repository, base_sha, tree_paths):
         try:
-            register = read_register(facts_github, facts_repository, base_sha, tree_paths, product)
+            register = read_register(facts_github, location.repository, base_sha, tree_paths, product)
         except (FactsUnavailable, *UNPARSEABLE):
             logger.info("knowledge_writer_facts_unavailable", product_slug=product.slug, exc_info=True)
             continue
@@ -163,10 +169,10 @@ def read_register(
     return register
 
 
-def facts_location(writer: WriterSettings) -> tuple[str, str]:
+def facts_location(writer: WriterSettings) -> FactsLocation:
     if not writer.facts_repository or not writer.facts_branch:
         raise FactsUnavailable("no facts branch is configured")
-    return writer.facts_repository, writer.facts_branch
+    return FactsLocation(repository=writer.facts_repository, branch=writer.facts_branch)
 
 
 def facts_branch_head(github: GitHubIntegration, facts_repository: str, facts_branch: str) -> str:
@@ -307,10 +313,10 @@ def push_staged_change(
 ) -> None:
     if source.repository is None or source.commit_sha is None:
         raise FactsPushRefused("no_source_change")
-    facts_repository, facts_branch = facts_location(writer)
-    head_sha = facts_branch_head(github, facts_repository, facts_branch)
-    tree_paths = facts_tree_paths(github, facts_repository, head_sha)
-    base_texts = register_texts(github, facts_repository, head_sha, tree_paths, product_slug)
+    location = facts_location(writer)
+    head_sha = facts_branch_head(github, location.repository, location.branch)
+    tree_paths = facts_tree_paths(github, location.repository, head_sha)
+    base_texts = register_texts(github, location.repository, head_sha, tree_paths, product_slug)
     with register_checkout(base_texts) as facts_dir:
         with refused_when_unparseable("register_unreadable"):
             register = load_register(facts_dir, product_slug)
@@ -340,9 +346,9 @@ def push_staged_change(
     if not change.paths:
         return
     commit = build_commit(
-        github, facts_repository, change, head_sha, message=f"facts({product_slug}): update for {source.commit_sha}"
+        github, location.repository, change, head_sha, message=f"facts({product_slug}): update for {source.commit_sha}"
     )
-    advance_ref(github, facts_repository, facts_branch, commit)
+    advance_ref(github, location.repository, location.branch, commit)
 
 
 def product_texts(texts: Mapping[str, str], product_slug: str) -> dict[str, str]:

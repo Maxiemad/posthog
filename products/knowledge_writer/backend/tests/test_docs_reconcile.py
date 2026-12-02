@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from posthog.models.integration import GitHubIntegration
 
-from products.knowledge_writer.backend.facade.contracts import AdapterVerdict, DocsRequest, IntakeOutcome
+from products.knowledge_writer.backend.facade.contracts import AdapterVerdict, DocsRequest, IntakeOutcome, IntakeStatus
 from products.knowledge_writer.backend.logic import docs_reconcile
 from products.knowledge_writer.backend.logic.docs_reconcile import (
     ClaimCheck,
@@ -95,7 +95,7 @@ def reconciled(
     *,
     quote: str | None = CURRENT_LIMIT,
     answers_every_claim: bool = True,
-    status: str = "started",
+    status: IntakeStatus = "started",
     has_budget: bool = True,
 ) -> tuple[list[DocsRequest], int]:
     submitted: list[DocsRequest] = []

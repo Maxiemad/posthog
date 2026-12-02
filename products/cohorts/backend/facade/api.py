@@ -331,9 +331,9 @@ def create_cohort_from_filters(
     """Creates a dynamic cohort the way the cohort API does: checked filters, a queued calculation and an activity log entry.
 
     Turns realtime on for the cohort when its filters allow it. A refusal leaves the cohort saved with realtime off.
-    Raises `ValueError` when the filters are not valid cohort filters.
+    Raises `ValueError` when the filters are not valid cohort filters, or read a property the user cannot read.
     """
-    from posthog.api.cohort import validate_filters_and_compute_realtime_support
+    from posthog.api.cohort import unreadable_criteria_refusal, validate_filters_and_compute_realtime_support
     from posthog.event_usage import report_user_action
     from posthog.models import User
     from posthog.models.activity_logging.activity_log import Detail, log_activity
@@ -345,6 +345,8 @@ def create_cohort_from_filters(
     clean_filters, cohort_type, errors = validate_filters_and_compute_realtime_support(filters, team)
     if errors:
         raise ValueError("; ".join(errors))
+    if refusal := unreadable_criteria_refusal(clean_filters, stored_filters=None, team=team, user=user):
+        raise ValueError(refusal)
     cohort = Cohort.objects.create(
         team_id=team_id,
         name=name,

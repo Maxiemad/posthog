@@ -8945,7 +8945,13 @@ class TestCohortTypeIntegration(APIBaseTest):
             (
                 "rename_resending_the_same_criteria_regrouped",
                 "active",
-                {"name": "Renamed", "value": "@posthog.com", "regrouped": True},
+                {"name": "Renamed", "value": "@posthog.com", "regrouped": "AND"},
+                200,
+            ),
+            (
+                "rename_resending_the_same_criteria_in_an_or_group",
+                "active",
+                {"name": "Renamed", "value": "@posthog.com", "regrouped": "OR"},
                 200,
             ),
             (
@@ -8975,7 +8981,7 @@ class TestCohortTypeIntegration(APIBaseTest):
         if "value" in change:
             condition = {"type": "person", "key": "email", "operator": "icontains", "value": change["value"]}
             if change.get("regrouped"):
-                condition = {"type": "AND", "values": [condition]}
+                condition = {"type": change["regrouped"], "values": [condition]}
             payload["filters"] = {"properties": {"type": "AND", "values": [condition]}}
 
         response = self.client.patch(f"/api/projects/{self.team.id}/cohorts/{cohort_id}", payload, format="json")

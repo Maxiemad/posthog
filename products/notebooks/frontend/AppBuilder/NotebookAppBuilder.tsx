@@ -1,6 +1,7 @@
 import './NotebookAppBuilder.scss'
 
 import { BindLogic, useActions, useValues } from 'kea'
+import posthog from 'posthog-js'
 import { type ComponentProps, useEffect, useState } from 'react'
 
 import { IconPlus } from '@posthog/icons'
@@ -25,6 +26,7 @@ import { isEmptyAppLayout } from './notebookAppLayout'
 import { notebookAppLogic } from './notebookAppLogic'
 import { NotebookAppPalette } from './NotebookAppPalette'
 import { NotebookAppPublicationChecks } from './NotebookAppPublicationChecks'
+import { NotebookAppSourceInspector } from './NotebookAppSourceInspector'
 import { NotebookAppSourceResult } from './NotebookAppSourceResult'
 import { NotebookAppTableCanvas } from './NotebookAppTableCanvas'
 import { NotebookAppTemplateModal } from './NotebookAppTemplateModal'
@@ -38,6 +40,7 @@ function DraftWorkspace({ visible, ...props }: ComponentProps<'fieldset'> & { vi
 
 export function NotebookAppBuilder({ shortId }: { shortId: string }): JSX.Element {
     const logic = notebookAppLogic({ shortId })
+    const [sourcesOpen, setSourcesOpen] = useState(false)
     const [templateModalOpen, setTemplateModalOpen] = useState(false)
     const { staleNodeIds } = useValues(notebookNodeStalenessLogic({ shortId }))
     const { isRunning, progressLabel } = useValues(notebookRunLogic({ shortId }))
@@ -148,6 +151,18 @@ export function NotebookAppBuilder({ shortId }: { shortId: string }): JSX.Elemen
     )
     return (
         <div className="NotebookAppBuilder mt-4" data-attr="notebook-app-builder">
+            {sourcesOpen && (
+                <NotebookAppSourceInspector
+                    shortId={shortId}
+                    markdown={markdownEditorValue}
+                    layout={layout}
+                    variables={variables}
+                    staleNodeIds={staleNodeIds}
+                    resultsAsOf={releaseReview?.results_as_of}
+                    onSource={openSource}
+                    onClose={() => setSourcesOpen(false)}
+                />
+            )}
             <NotebookAppEditorAgentContext shortId={shortId} canvasNodeId={canvas?.node_id} />
             {editing && templateModalOpen && (
                 <NotebookAppTemplateModal
@@ -219,6 +234,16 @@ export function NotebookAppBuilder({ shortId }: { shortId: string }): JSX.Elemen
                     )}
                     <LemonMenu
                         items={[
+                            {
+                                label: 'Inspect data sources',
+                                onClick: () => {
+                                    setSourcesOpen(true)
+                                    posthog.capture('notebook app sources inspected', {
+                                        short_id: shortId,
+                                        surface: 'builder',
+                                    })
+                                },
+                            },
                             { label: 'Open notebook', to: urls.notebook(shortId) },
                             editing &&
                                 !canvasPresentation &&

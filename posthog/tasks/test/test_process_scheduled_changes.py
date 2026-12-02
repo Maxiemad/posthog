@@ -241,16 +241,12 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         [
             ("deleted_cohort", "unrecoverable", "has been deleted"),
             ("disabled_dependency", "recoverable", "depends on disabled flags"),
-            ("restricted_property", "unrecoverable", "don't have access to (salary)"),
         ]
     )
     def test_scheduled_enable_rejected_by_the_flag_api(
         self, rejection: str, classification: str, expected_error: str
     ) -> None:
-        if rejection == "restricted_property":
-            restrict_properties(self, [SALARY])
-            prop = SALARY_CONDITION
-        elif rejection == "deleted_cohort":
+        if rejection == "deleted_cohort":
             cohort = Cohort.objects.create(team=self.team, name="Retired cohort", deleted=True)
             prop = {"key": "id", "type": "cohort", "value": cohort.id}
         else:

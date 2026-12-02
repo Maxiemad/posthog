@@ -174,7 +174,7 @@ class TestScheduledChangeGating(APIBaseTest):
             organization_member_id=self.organization_membership.id,
         )
 
-    def test_approved_condition_on_a_property_the_requester_can_no_longer_read_is_not_retried(self, _mock_enabled):
+    def test_approved_condition_applies_after_the_requester_loses_access_to_its_property(self, _mock_enabled):
         self._update_policy()
         member_rule = self._restrict_salary_to_self()
         flag = self._disabled_flag()
@@ -188,10 +188,10 @@ class TestScheduledChangeGating(APIBaseTest):
         process_scheduled_changes()
 
         flag.refresh_from_db()
-        assert len(flag.filters["groups"]) == 1
+        assert flag.filters["groups"][-1]["properties"] == SALARY_CONDITION_PAYLOAD["value"]["groups"][0]["properties"]
         scheduled.refresh_from_db()
         assert scheduled.executed_at is not None
-        assert json.loads(scheduled.failure_reason or "{}")["will_retry"] is False
+        assert scheduled.failure_reason is None
 
     def test_pending_cr_past_window_is_expired_and_change_skipped(self, _mock_enabled):
         self._enable_policy()

@@ -3092,10 +3092,12 @@ class FeatureFlagSerializer(
                     self._free_key_held_by_soft_deleted_flags(new_key, exclude_pk=locked_instance.pk)
 
                 _carry_loaded_state(instance, locked_instance)
-                # The pre-lock read loaded the tags before another writer could change them. A stale save that
-                # leaves the tags unchanged does not write them, so the response reads them again under the lock.
-                # Otherwise the response pairs the new version with the old tags, and the next save writes them back.
-                locked_instance.__dict__.pop("prefetched_tags", None)
+                if (instance.version or 0) != locked_version:
+                    # Another writer saved between the pre-lock read and the lock, so the relations that read loaded
+                    # are old. A stale save does not write the relations it leaves unchanged. The response reads
+                    # them again, because the next save sends back what this response returns, with the new version.
+                    locked_instance.__dict__.pop("prefetched_tags", None)
+                    locked_instance.__dict__.pop("_prefetched_objects_cache", None)
 
                 with ImpersonatedContext(request):
                     # TaggedItemSerializerMixin.update writes the tags of initial_data. A stale save keeps unchanged

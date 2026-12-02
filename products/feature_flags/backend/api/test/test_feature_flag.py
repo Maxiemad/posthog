@@ -2224,6 +2224,7 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
                 "server_renamed_user_tagged",
                 {"name": "Updated name"},
                 {"tags": ["alpha", "beta"]},
+                ["alpha"],
                 200,
                 "Updated name",
                 {"alpha", "beta"},
@@ -2232,6 +2233,7 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
                 "both_changed_tags_differently",
                 {"tags": ["alpha", "gamma"]},
                 {"tags": ["alpha", "beta"]},
+                ["alpha"],
                 409,
                 "original name",
                 {"alpha", "gamma"},
@@ -2240,6 +2242,7 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
                 "both_changed_tags_alike",
                 {"tags": ["alpha", "beta"]},
                 {"tags": ["Beta", "alpha"]},
+                ["alpha"],
                 200,
                 "original name",
                 {"alpha", "beta"},
@@ -2248,6 +2251,7 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
                 "server_tagged_user_renamed",
                 {"tags": ["alpha", "gamma"]},
                 {"name": "User name", "tags": ["alpha"]},
+                ["alpha"],
                 200,
                 "User name",
                 {"alpha", "gamma"},
@@ -2255,7 +2259,8 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
             (
                 "original_flag_tags_hold_non_strings",
                 {"name": "Updated name"},
-                {"tags": ["alpha", "beta"], "original_tags": ["alpha", None, 1]},
+                {"tags": ["alpha", "beta"]},
+                ["alpha", None, 1],
                 200,
                 "Updated name",
                 {"alpha", "beta"},
@@ -2264,6 +2269,7 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
                 "user_sent_field_without_stored_value",
                 {"name": "Updated name"},
                 {"creation_context": "experiments"},
+                ["alpha"],
                 200,
                 "Updated name",
                 {"alpha"},
@@ -2276,6 +2282,7 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
         _name,
         server_change,
         user_change,
+        original_tags,
         expected_status,
         expected_name,
         expected_tags,
@@ -2296,8 +2303,6 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
-        user_change = dict(user_change)
-        original_tags = user_change.pop("original_tags", ["alpha"])
         response = self.client.patch(
             f"/api/projects/{self.team.id}/feature_flags/{flag_id}",
             {

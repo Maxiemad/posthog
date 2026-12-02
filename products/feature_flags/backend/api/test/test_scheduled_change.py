@@ -903,6 +903,16 @@ class TestScheduledChangeRestrictedProperties(APIBaseTest):
                 status.HTTP_400_BAD_REQUEST,
             ),
             (
+                "turns_it_on",
+                {"operation": "update_status", "value": True},
+                status.HTTP_400_BAD_REQUEST,
+            ),
+            (
+                "turns_it_off",
+                {"operation": "update_status", "value": False},
+                status.HTTP_201_CREATED,
+            ),
+            (
                 "adds_a_condition_next_to_them",
                 {
                     "operation": "add_release_condition",

@@ -3914,7 +3914,7 @@ def reject_unreadable_scheduled_change(flag: FeatureFlag, payload: Any, user: Us
         serializer_data = build_scheduled_change_serializer_data(flag, payload)
     except (TypeError, ValueError):
         return
-    if serializer_data is None or "filters" not in serializer_data:
+    if serializer_data is None:
         return
     serializer = FeatureFlagSerializer(
         flag,
@@ -3924,6 +3924,13 @@ def reject_unreadable_scheduled_change(flag: FeatureFlag, payload: Any, user: Us
             "project_id": flag.team.project_id,
         },
     )
+    if serializer_data.get("active") is True:
+        # The flag may be off by the time this fires, so a scheduled turn-on is checked whatever its state now.
+        keys = serializer._unreadable_keys(flag.filters, flag.key)
+        if keys:
+            raise _restricted_flag_change_error(keys, "whether it is on")
+    if "filters" not in serializer_data:
+        return
     serializer._reject_unreadable_targeting(
         # The builder only returns filters for a config version 1 flag, so the guarded v1 read cannot raise.
         serializer_data["filters"],

@@ -2474,6 +2474,41 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
         self.assertEqual(flag.last_modified_by, self.user)
 
     @patch("products.feature_flags.backend.api.feature_flag.report_user_action")
+    def test_stale_delete_tombstones_the_key_another_writer_saved_after_the_flag_was_read(
+        self, mock_report_user_action
+    ):
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/feature_flags/",
+            {"name": "original name", "key": "stale-delete-race"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        flag_id = response.json()["id"]
+        create_experiment(
+            team_id=self.team.id, feature_flag_id=flag_id, created_by_id=self.user.id, name="Draft experiment"
+        )
+        original_flag = self.client.get(f"/api/projects/{self.team.id}/feature_flags/{flag_id}").json()
+
+        read_flag = FeatureFlagViewSet.get_object
+
+        def read_flag_then_another_writer_renames(viewset):
+            flag = read_flag(viewset)
+            FeatureFlag.objects.filter(pk=flag_id).update(key="renamed-after-read", version=2)
+            return flag
+
+        with patch.object(FeatureFlagViewSet, "get_object", read_flag_then_another_writer_renames):
+            response = self.client.patch(
+                f"/api/projects/{self.team.id}/feature_flags/{flag_id}",
+                {"deleted": True, "version": original_flag["version"], "original_flag": original_flag},
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        flag = FeatureFlag.objects_including_soft_deleted.get(id=flag_id)
+        self.assertTrue(flag.deleted)
+        self.assertEqual(flag.key, f"renamed-after-read:deleted:{flag_id}")
+
+    @patch("products.feature_flags.backend.api.feature_flag.report_user_action")
     def test_updating_feature_flag_does_not_fail_when_version_not_in_request(self, mock_report_user_action):
         with time_machine.travel("2021-08-25T22:09:14.252Z", tick=False) as frozen_datetime:
             response = self.client.post(

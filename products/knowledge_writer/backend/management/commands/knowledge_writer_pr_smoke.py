@@ -152,10 +152,17 @@ class Command(BaseCommand):
             help="Send a merged pull request through the merge check as a webhook would, then free it for the next run",
         )
         parser.add_argument("--agent-timeout-minutes", type=int, default=240)
+        parser.add_argument(
+            "--facts-branch",
+            default=None,
+            help="Base branch on KNOWLEDGE_WRITER_FACTS_REPOSITORY (defaults to KNOWLEDGE_WRITER_FACTS_BRANCH or main)",
+        )
 
     def handle(self, *args, **options) -> None:
         if not settings.DEBUG:
             raise CommandError("This command only runs with DEBUG=1")
+        if options.get("facts_branch"):
+            os.environ["KNOWLEDGE_WRITER_FACTS_BRANCH"] = str(options["facts_branch"]).strip()
         repository: str = options["repo"]
         if repository.lower() == PRODUCTION_DOCS_REPOSITORY:
             raise CommandError("Refusing to run against PostHog/posthog.com; use a scratch fork")

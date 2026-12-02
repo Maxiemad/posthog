@@ -2263,7 +2263,9 @@ class ProcessTaskWorkflow(PostHogWorkflow):
         checkout_repository = self.context.repositories[0] if len(self.context.repositories) == 1 else None
         will_checkout = bool(checkout_repository and prepared.branch and has_clone_credentials)
 
-        overlap = bool(self.context.overlap_clone_boot_enabled and will_clone)
+        state_overlap = (self.context.state or {}).get("overlap_clone_boot_enabled")
+        overlap_enabled = self.context.overlap_clone_boot_enabled if state_overlap is None else bool(state_overlap)
+        overlap = bool(overlap_enabled and will_clone)
         boot_path = "overlap" if overlap else "classic"
         launch_ms: int | None = None
         agent_prepare_ms: int | None = None
@@ -2305,6 +2307,8 @@ class ProcessTaskWorkflow(PostHogWorkflow):
                     )
                 except Exception as error:
                     if _is_dead_sandbox_failure(error):
+                        raise
+                    if bool((self.context.state or {}).get("fail_on_any_clone_failure")):
                         raise
                     if fail_on_primary_clone_failure and repository == repositories_to_clone[0]:
                         raise

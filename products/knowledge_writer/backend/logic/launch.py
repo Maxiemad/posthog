@@ -21,6 +21,8 @@ from ..facade.contracts import DocsRequest
 from ..settings import WriterSettings, docs_source_for
 from ..task_profiles import WRITER
 from . import docs_pages
+from .facts_runner import FACTS_CLI_ATTACHMENT_NAME, DerivedLaunchConfig, build_derived_launch_artifacts
+from .product_scope import is_derived_knowledge_enabled
 from .records import (
     BASE_SHA_STATE_KEY,
     DOCS_CONTENT_ROOT_STATE_KEY,
@@ -203,11 +205,14 @@ def start_writer(
     rules_text_by_path: Mapping[str, str] | None = None,
     start_workflow: bool = True,
     before_task_create: Callable[[], None] | None = None,
+    product_slug: str | None = None,
+    facts_base_sha: str | None = None,
+    facts_branch: str | None = None,
 ) -> UUID:
     docs_folders = docs_folders_of(writer, request.docs_content_root)
     docs_url_path = docs_url_path_of(writer)
     rules_text_by_path = rules_text_by_path or {}
-    state_entries = {
+    state_entries: dict[str, object] = {
         REQUEST_STATE_KEY: request_json.dump_python(
             request, mode="json", exclude={"docs_content_root", *SOURCE_CHANGE_FIELDS}
         ),
@@ -229,6 +234,35 @@ def start_writer(
             for path, name in rules_attachment_names(list(rules_text_by_path)).items()
         ),
     ]
+    extra_run_state = no_store_connectors_run_state()
+    repositories: list[str] | None = None
+    if (
+        product_slug
+        and facts_base_sha
+        and writer.facts_repository
+        and request.source_repository
+        and request.source_commit_sha
+        and is_derived_knowledge_enabled(team, facts_repository=writer.facts_repository)
+    ):
+        derived = build_derived_launch_artifacts(
+            DerivedLaunchConfig(
+                product_slug=product_slug,
+                facts_repository=writer.facts_repository,
+                facts_base_sha=facts_base_sha,
+                docs_repository=writer.docs_repository,
+                docs_base_sha=base_sha,
+                source_repository=request.source_repository,
+                source_commit_sha=request.source_commit_sha,
+                dedupe_id=request.dedupe_id,
+                run_id=str(uuid4()),
+                facts_branch=facts_branch or writer.facts_branch,
+            )
+        )
+        stored_inputs.append(stored_run_input(team.id, FACTS_CLI_ATTACHMENT_NAME, derived.bundle_bytes))
+        description = f"{description}\n\n{derived.prompt_section}"
+        extra_run_state = {**extra_run_state, **derived.extra_run_state}
+        state_entries.update(derived.state_entries)
+        repositories = [writer.docs_repository, writer.facts_repository, request.source_repository]
     with transaction.atomic():
         task_id = create_writer_task(
             request,
@@ -238,6 +272,8 @@ def start_writer(
             start_workflow=start_workflow,
             before_task_create=before_task_create,
             before_task_dispatch=attach_run_inputs(team.id, description, stored_inputs),
+            extra_run_state=extra_run_state,
+            repositories=repositories,
         )
         for key, value in state_entries.items():
             tasks_facade.update_task_state_entry(task_id, team.id, key, replace_entry_with(value))
@@ -253,7 +289,12 @@ def create_writer_task(
     start_workflow: bool,
     before_task_create: Callable[[], None] | None,
     before_task_dispatch: Callable[[UUID], dict[str, Any]] | None = None,
+    extra_run_state: dict[str, object] | None = None,
+    repositories: list[str] | None = None,
 ) -> UUID:
+    extra_kwargs: dict[str, object] = {}
+    if repositories is not None:
+        extra_kwargs["repositories"] = repositories
     return tasks_facade.create_and_run_task(
         team=team,
         title=f"Docs: {request.source_url}"[:255],
@@ -263,13 +304,14 @@ def create_writer_task(
         repository=writer.docs_repository,
         create_pr=False,
         posthog_mcp_scopes=[],
-        extra_run_state=no_store_connectors_run_state(),
+        extra_run_state=extra_run_state if extra_run_state is not None else no_store_connectors_run_state(),
         origin_key=request.dedupe_id,
         start_workflow=start_workflow,
         inactivity_timeout_seconds=WRITER_IDLE_TIMEOUT_SECONDS,
         github_token_scope=WRITER_GITHUB_TOKEN_SCOPE,
         before_task_create=before_task_create,
         before_task_dispatch=before_task_dispatch,
+        **extra_kwargs,
     ).task_id
 
 

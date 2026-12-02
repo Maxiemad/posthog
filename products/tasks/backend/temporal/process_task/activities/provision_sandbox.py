@@ -674,6 +674,13 @@ def _build_environment_variables(
                     f"Skipped reserved/blocked sandbox environment variable keys from '{sandbox_environment.name}': {', '.join(sorted(skipped_keys))}",
                 )
 
+    if task.internal and isinstance((ctx.state or {}).get("internal_sandbox_env"), dict):
+        raw_internal_env = (ctx.state or {})["internal_sandbox_env"]
+        safe_internal_vars, _ = filter_user_sandbox_env_vars(
+            {str(k): str(v) for k, v in raw_internal_env.items() if isinstance(k, str) and isinstance(v, str)}
+        )
+        environment_variables.update(safe_internal_vars)
+
     if ctx.agent_egress_git_reads or (ctx.state or {}).get("agent_egress_git_reads") is True:
         environment_variables.pop("GITHUB_TOKEN", None)
         environment_variables.pop("GH_TOKEN", None)
@@ -1316,6 +1323,23 @@ def clone_repository_in_sandbox(input: CloneRepositoryInSandboxInput) -> CloneRe
 
         state = parse_run_state(ctx.state)
         is_resume = bool(state.resume_from_run_id or state.same_run_resume)
+        shallow_clone = input.shallow_clone
+        commit_sha: str | None = None
+        spec_branch: str | None = None
+        raw_specs = (ctx.state or {}).get("repository_clone_specs")
+        if isinstance(raw_specs, list):
+            for spec_entry in raw_specs:
+                if (
+                    isinstance(spec_entry, dict)
+                    and str(spec_entry.get("repository") or "").lower() == input.repository.lower()
+                ):
+                    shallow_clone = bool(spec_entry.get("shallow", shallow_clone))
+                    blobless_clone = bool(spec_entry.get("blobless", blobless_clone))
+                    raw_sha = spec_entry.get("commit_sha")
+                    commit_sha = str(raw_sha) if isinstance(raw_sha, str) and raw_sha else None
+                    raw_branch = spec_entry.get("branch")
+                    spec_branch = str(raw_branch) if isinstance(raw_branch, str) and raw_branch else None
+                    break
 
         with StepTimer(
             "repository_clone",
@@ -1326,11 +1350,12 @@ def clone_repository_in_sandbox(input: CloneRepositoryInSandboxInput) -> CloneRe
             clone_result = sandbox.clone_repository(
                 input.repository,
                 github_token=github_token,
-                shallow=input.shallow_clone,
-                branch=ctx.branch if is_resume else None,
+                shallow=shallow_clone,
+                branch=ctx.branch if is_resume else spec_branch,
                 blobless=blobless_clone,
-                baked_repo_clone=ctx.baked_repo_clone_enabled,
+                baked_repo_clone=ctx.baked_repo_clone_enabled and commit_sha is None and spec_branch is None,
                 gitlab_token=input.gitlab_token,
+                commit_sha=commit_sha,
             )
 
             if is_resume and ctx.branch and _is_missing_remote_branch_clone_error(clone_result):

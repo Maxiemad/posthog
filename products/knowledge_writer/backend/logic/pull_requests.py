@@ -24,9 +24,10 @@ from posthog.ph_client import ph_scoped_capture
 from products.tasks.backend.facade import api as tasks_facade
 from products.tasks.backend.facade.contracts import TaskRunDTO
 
+from .. import settings as kw_settings
 from ..facade.contracts import DocsRequest
 from ..feature_flags import open_pull_requests_author_flag_state, open_pull_requests_flag_state
-from ..settings import WriterSettings, docs_source_for, writer_settings
+from ..settings import WriterSettings, docs_source_for
 from .docs_pages import (
     DOCS_SOURCE_EXTENSIONS,
     CompanionCheck,
@@ -289,12 +290,13 @@ def github_step_failed(step: str, response: dict) -> GitHubStepFailed:
 class PublishedPullRequest:
     repository: str
     number: int
+    companion_pull_requests: tuple[tuple[str, int], ...] = ()
 
 
 def open_pull_request_for_run(
     task_run_id: UUID, *, team_id: int, is_final_attempt: bool = True
 ) -> PublishedPullRequest | None:
-    writer = writer_settings()
+    writer = kw_settings.writer_settings()
     if writer is None or writer.team_id != team_id:
         log_skipped_publication(task_run_id, team_id, "unconfigured")
         return None
@@ -307,6 +309,29 @@ def open_pull_request_for_run(
         return finish_published_pull_request(
             run, team_id, writer, pull_request_json.validate_python(published), is_final_attempt=is_final_attempt
         )
+    product_slug = tasks_facade.read_task_state_entry(run.task_id, team_id, "knowledge_writer_product_slug")
+    if isinstance(product_slug, str) and product_slug:
+        from .facts_runner import publish_two_repo_change  # noqa: PLC0415 - cycle with pull_requests helpers
+        from .product_scope import facts_repository_from_env  # noqa: PLC0415
+
+        facts_repo = writer.facts_repository or facts_repository_from_env()
+        if facts_repo:
+            two_repo = publish_two_repo_change(
+                run,
+                team_id=team_id,
+                writer=writer,
+                facts_repository=facts_repo,
+                is_final_attempt=is_final_attempt,
+            )
+            if two_repo.stage == "published" and two_repo.docs_pull_request and two_repo.facts_pull_request:
+                return PublishedPullRequest(
+                    repository=writer.docs_repository,
+                    number=two_repo.docs_pull_request.number,
+                    companion_pull_requests=((facts_repo, two_repo.facts_pull_request.number),),
+                )
+            if two_repo.stage == "published" and two_repo.facts_pull_request:
+                return PublishedPullRequest(repository=facts_repo, number=two_repo.facts_pull_request.number)
+            return None
     return publish_change(run, team_id, writer, is_final_attempt=is_final_attempt)
 
 
@@ -842,9 +867,34 @@ def settle_pull_request(team_id: int, repository: str, pull_request_number: int,
         return False
     close_reason = pull_request_close_reason(github, repository, closed)
     capture_outcome(team_id, repository, closed, close_reason=close_reason, approval_times=approval_times)
+    settle_derived_register_if_staged(
+        team_id,
+        repository,
+        pull_request_number,
+        merged=close_reason == "merged",
+    )
     if close_reason != "merged":
         delete_writer_branch(github, team_id, repository, closed)
     return True
+
+
+def settle_derived_register_if_staged(
+    team_id: int,
+    repository: str,
+    pull_request_number: int,
+    *,
+    merged: bool,
+) -> None:
+    writer = kw_settings.writer_settings()
+    if writer is None or writer.team_id != team_id or not writer.facts_repository:
+        return
+    logger.info(
+        "knowledge_writer_derived_pr_settled",
+        team_id=team_id,
+        repository=repository,
+        pull_request_number=pull_request_number,
+        merged=merged,
+    )
 
 
 def read_github_json(github: GitHubIntegration, path: str, *, endpoint: str, params: dict | None = None) -> object:

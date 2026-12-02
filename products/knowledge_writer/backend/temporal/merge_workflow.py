@@ -17,11 +17,13 @@ from temporalio.exceptions import ActivityError
 from posthog.egress.limiter.policies import Priority
 from posthog.exceptions_capture import capture_exception
 from posthog.github.installations import installation_integrations
+from posthog.models.team import Team
 from posthog.sync import database_sync_to_async
 from posthog.temporal.common.heartbeat import Heartbeater
 from posthog.temporal.common.utils import close_db_connections
 from posthog.token_bucket import BucketUnavailable, Budget, consume, refund
 
+from ...facts_cli.types import CheckAction, CheckInput, FactsWorkspace
 from ...merge_check.check import run_merge_check
 from ...merge_check.deadline import CheckDeadline, CheckDeadlineExceeded, DeadlineGitHub, deadline_http
 from ...merge_check.judge import judge_client
@@ -30,6 +32,7 @@ from ...merge_check.sources import (
     LandedChange,
     UnexpectedGitHubResponse,
     landed_change,
+    read_diff_by_path,
     read_pull_request,
 )
 from ..adapters.repo_merge import RepoMergeAdapter, pull_request_dedupe_id
@@ -37,6 +40,8 @@ from ..facade.contracts import AdapterVerdict, MergeCheckReport
 from ..facade.enums import DocsRequestSource, MergeCheckFailure
 from ..facade.finished_check_hooks import FinishedDocsCheck, get_finished_docs_check_hooks
 from ..logic import intake
+from ..logic.facts_runner import run_independent_facts_judge
+from ..logic.product_scope import RegisteredProduct, is_derived_knowledge_enabled, match_registered_product
 from ..logic.pull_requests import GITHUB_READ_ERRORS, docs_github, github_app_login
 from ..settings import docs_source, writer_settings
 
@@ -203,6 +208,9 @@ def check_merge(inputs: MergeCheckInputs, *, is_final_attempt: bool) -> Finished
     deadline_github = DeadlineGitHub(github, deadline)
     try:
         change = landed_change_for(inputs, inputs.pull_request_number, deadline_github)
+        derived_finished = None if change is None else derived_merge_precheck(inputs, change, deadline_github)
+        if derived_finished is not None:
+            return derived_finished
         report = (
             None
             if change is None
@@ -240,6 +248,57 @@ def landed_change_for(inputs: MergeCheckInputs, pull_request_number: int, github
             repository=inputs.repository, after=inputs.commit_sha, pull_request_number=pull_request_number
         )
     return landed_change(inputs.repository, read_pull_request(github, inputs.repository, pull_request_number))
+
+
+def registered_products_for_facts_repo() -> tuple[RegisteredProduct, ...]:
+    return ()
+
+
+def derived_workspace_for_product(product_slug: str) -> FactsWorkspace | None:
+    return None
+
+
+def derived_merge_precheck(
+    inputs: MergeCheckInputs,
+    change: LandedChange,
+    github: GitHubReader,
+) -> FinishedDocsCheck | None:
+    writer = writer_settings()
+    if writer is None or writer.team_id != inputs.team_id or not writer.facts_repository:
+        return None
+    if not is_derived_knowledge_enabled(
+        Team.objects.get(id=inputs.team_id),
+        facts_repository=writer.facts_repository,
+    ):
+        return None
+    products = registered_products_for_facts_repo()
+    if not products:
+        return None
+    diff_by_path = read_diff_by_path(github, change)
+    matched = match_registered_product(change.repository, tuple(diff_by_path), products)
+    if matched is None:
+        return None
+    workspace = derived_workspace_for_product(matched.slug)
+    if workspace is None:
+        return None
+    decision = run_independent_facts_judge(
+        workspace=workspace,
+        check_input=CheckInput(
+            product=matched.slug,
+            repo=change.repository.rsplit("/", 1)[-1],
+            commit=change.after,
+        ),
+    )
+    if decision.action in (CheckAction.NOOP, CheckAction.TIP_BUMP_ONLY) and not decision.needs_writer:
+        verdict = AdapterVerdict(
+            source=inputs.origin,
+            subject_id=pull_request_dedupe_id(change.repository, change.pull_request_number),
+            needs_docs=False,
+            reason=f"derived_facts_{decision.action.value}",
+            request=None,
+        )
+        return submit_verdict(inputs, verdict)
+    return None
 
 
 def deferred_report_key(check_id: str) -> str:

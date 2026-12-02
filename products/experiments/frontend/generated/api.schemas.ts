@@ -2422,6 +2422,7 @@ export type _ExperimentApiMetricsListApi = ExperimentApiMetricApi[]
  * * `flag_shared` - Flag Shared
  * * `stale_experiment` - Stale Experiment
  * * `exposure_rows_left_out` - Exposure Rows Left Out
+ * * `rule_changed_since_launch` - Rule Changed Since Launch
  */
 export type ExperimentHealthFindingCodeEnumApi =
     (typeof ExperimentHealthFindingCodeEnumApi)[keyof typeof ExperimentHealthFindingCodeEnumApi]
@@ -2459,6 +2460,7 @@ export const ExperimentHealthFindingCodeEnumApi = {
     FlagShared: 'flag_shared',
     StaleExperiment: 'stale_experiment',
     ExposureRowsLeftOut: 'exposure_rows_left_out',
+    RuleChangedSinceLaunch: 'rule_changed_since_launch',
 } as const
 
 /**
@@ -2536,6 +2538,7 @@ export const ExperimentHealthFindingActionKindEnumApi = {
  * * `events_billing_limit` - Events Billing Limit
  * * `feature_flags_billing_limit` - Feature Flags Billing Limit
  * * `exposure_rows_left_out` - Exposure Rows Left Out
+ * * `rule_changed_since_launch` - Rule Changed Since Launch
  */
 export type ExperimentHealthCheckKeyEnumApi =
     (typeof ExperimentHealthCheckKeyEnumApi)[keyof typeof ExperimentHealthCheckKeyEnumApi]
@@ -2571,6 +2574,7 @@ export const ExperimentHealthCheckKeyEnumApi = {
     EventsBillingLimit: 'events_billing_limit',
     FeatureFlagsBillingLimit: 'feature_flags_billing_limit',
     ExposureRowsLeftOut: 'exposure_rows_left_out',
+    RuleChangedSinceLaunch: 'rule_changed_since_launch',
 } as const
 
 /**
@@ -2612,7 +2616,8 @@ export interface ExperimentHealthFindingApi {
      * * `result_ready` - Result Ready
      * * `flag_shared` - Flag Shared
      * * `stale_experiment` - Stale Experiment
-     * * `exposure_rows_left_out` - Exposure Rows Left Out */
+     * * `exposure_rows_left_out` - Exposure Rows Left Out
+     * * `rule_changed_since_launch` - Rule Changed Since Launch */
     code: ExperimentHealthFindingCodeEnumApi
     /**
      * The case within the code, when a code covers several, for example 'running_but_no_rollout' within 'flag_off_while_running'. Null when the code has one case.
@@ -2674,7 +2679,8 @@ export interface ExperimentHealthFindingApi {
      * * `multiple_variants_share` - Multiple Variants Share
      * * `events_billing_limit` - Events Billing Limit
      * * `feature_flags_billing_limit` - Feature Flags Billing Limit
-     * * `exposure_rows_left_out` - Exposure Rows Left Out */
+     * * `exposure_rows_left_out` - Exposure Rows Left Out
+     * * `rule_changed_since_launch` - Rule Changed Since Launch */
     check: ExperimentHealthCheckKeyEnumApi
 }
 
@@ -3093,7 +3099,8 @@ export interface ExperimentHealthCheckResultApi {
      * * `multiple_variants_share` - Multiple Variants Share
      * * `events_billing_limit` - Events Billing Limit
      * * `feature_flags_billing_limit` - Feature Flags Billing Limit
-     * * `exposure_rows_left_out` - Exposure Rows Left Out */
+     * * `exposure_rows_left_out` - Exposure Rows Left Out
+     * * `rule_changed_since_launch` - Rule Changed Since Launch */
     key: ExperimentHealthCheckKeyEnumApi
     /** The problem the check looks for, for example 'Metrics not set up'. */
     name: string

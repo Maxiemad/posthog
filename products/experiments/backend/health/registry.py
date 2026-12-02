@@ -107,6 +107,7 @@ from products.experiments.backend.health.checks.new_flag_no_traffic import (
 )
 from products.experiments.backend.health.checks.no_metric import no_metric, no_metric_values
 from products.experiments.backend.health.checks.result_ready import SIGNIFICANT_DAYS, result_ready, result_ready_values
+from products.experiments.backend.health.checks.rule_changed import rule_changed_since_launch
 from products.experiments.backend.health.checks.shared_flag import flag_shared, flag_shared_values
 from products.experiments.backend.health.checks.split_changed import (
     split_changed_mid_run,
@@ -232,6 +233,17 @@ EXPERIMENT_HEALTH_CHECKS: tuple[HealthCheck, ...] = (
         run=release_conditions_changed_mid_run,
         read=release_conditions_changed_values,
         read_rows=release_conditions_changed_rows,
+    ),
+    HealthCheck(
+        key=ExperimentHealthCheckKey.RULE_CHANGED_SINCE_LAUNCH,
+        name="Feature flag rule changes since launch",
+        description=(
+            "Compares the experiment's feature flag rule with the rule saved at launch. The results count exposures by "
+            "the rule saved at launch, so a removed rule or a renamed flag stops new exposures from counting, and a "
+            "changed variant split biases the results."
+        ),
+        run=rule_changed_since_launch,
+        skip_on_flag_rule=None,
     ),
     HealthCheck(
         key=ExperimentHealthCheckKey.FLAG_VARIANTS_MISMATCH,

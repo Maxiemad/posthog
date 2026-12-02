@@ -61,6 +61,7 @@ export type ExperimentHealthFindingCode =
     | 'flag_shared'
     | 'stale_experiment'
     | 'exposure_rows_left_out'
+    | 'rule_changed_since_launch'
 
 export interface ExperimentHealthFinding {
     code: ExperimentHealthFindingCode

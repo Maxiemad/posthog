@@ -122,21 +122,45 @@ def read_available_facts(
     facts_repository, facts_branch = facts_location(writer)
     base_sha = facts_branch_head(facts_github, facts_repository, facts_branch)
     tree_paths = facts_tree_paths(facts_github, facts_repository, base_sha)
-    changed_paths = changed_source_paths(source_github, source.repository, source.commit_sha)
-    matches = [
-        product
-        for product in registered_products(facts_github, facts_repository, base_sha, tree_paths)
-        if match_registered_product(source.repository, changed_paths, [product]) is not None
-    ]
+    products = registered_products(facts_github, facts_repository, base_sha, tree_paths)
+    matches = [product for product in products if product.slug == source.product]
+    if source.product is None:
+        changed_paths = changed_source_paths(source_github, source.repository, source.commit_sha)
+        matches = [
+            product
+            for product in products
+            if match_registered_product(source.repository, changed_paths, [product]) is not None
+        ]
     if not matches:
         return None
     if len(matches) > 1:
         raise FactsUnavailable(f"more than one product covers the change: {[match.slug for match in matches]}")
     product = matches[0]
-    texts = register_texts(facts_github, facts_repository, base_sha, tree_paths, product.slug)
-    with register_checkout(texts) as facts_dir:
-        require_readable(load_register(facts_dir, product.slug), product)
+    read_register(facts_github, facts_repository, base_sha, tree_paths, product)
     return AvailableFacts(product_slug=product.slug, base_sha=base_sha)
+
+
+def readable_registers(writer: WriterSettings, facts_github: GitHubIntegration) -> Iterator[FactsRegister]:
+    facts_repository, facts_branch = facts_location(writer)
+    base_sha = facts_branch_head(facts_github, facts_repository, facts_branch)
+    tree_paths = facts_tree_paths(facts_github, facts_repository, base_sha)
+    for product in registered_products(facts_github, facts_repository, base_sha, tree_paths):
+        try:
+            register = read_register(facts_github, facts_repository, base_sha, tree_paths, product)
+        except (FactsUnavailable, *UNPARSEABLE):
+            logger.info("knowledge_writer_facts_unavailable", product_slug=product.slug, exc_info=True)
+            continue
+        yield register
+
+
+def read_register(
+    github: GitHubIntegration, facts_repository: str, sha: str, tree_paths: list[str], product: RegisteredProduct
+) -> FactsRegister:
+    texts = register_texts(github, facts_repository, sha, tree_paths, product.slug)
+    with register_checkout(texts) as facts_dir:
+        register = load_register(facts_dir, product.slug)
+    require_readable(register, product)
+    return register
 
 
 def facts_location(writer: WriterSettings) -> tuple[str, str]:

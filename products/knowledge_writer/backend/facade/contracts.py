@@ -28,6 +28,8 @@ class DocsRequest:
     source_repository: str | None = None
     source_commit_sha: str | None = None
     source_author_login: str | None = None
+    source_paths: tuple[str, ...] = ()
+    source_product: str | None = None
 
 
 @dataclass(frozen=True, config={"extra": "forbid"})

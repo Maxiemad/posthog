@@ -14,6 +14,7 @@ such as email addresses, IP addresses and ids, go to the model and into the stor
 
 import re
 import json
+from bisect import bisect_left
 from collections.abc import Iterable, Sequence
 from urllib.parse import unquote
 
@@ -33,7 +34,8 @@ from posthog.models.utils import (
 
 _PLACEHOLDER = re.compile(r"__masked_secret_[1-9][0-9]*__")
 # A model can change the case of a placeholder or drop an underscore. Such a variant is not a placeholder of the run.
-_PLACEHOLDER_VARIANT = re.compile(r"_*masked_secret_[0-9]+_*", re.IGNORECASE)
+# The underscores before it match only from the start of their run, so a long run costs one scan.
+_PLACEHOLDER_VARIANT = re.compile(r"(?:(?<!_)_+)?masked_secret_[0-9]+_*", re.IGNORECASE)
 
 PLACEHOLDER_PROMPT = """Some secrets in the queries are masked. A placeholder such as '__masked_secret_1__' stands for \
 one secret, such as an API key, a token or a password. The same placeholder always stands for the same secret. When \
@@ -41,7 +43,7 @@ your answer needs such a value, copy its placeholder exactly. Do not change a pl
 one."""
 
 # Raise this when the masker starts to mask more, so a run drafts again each measure that an older masker let through.
-MASKING_VERSION = 6
+MASKING_VERSION = 7
 
 # A name names a secret field when its last word, or its last words joined, is one of these or its plural. Words split
 # at each separator and where a capital follows a lowercase letter, so `api_key`, `apiKey`, `x-api-key`, `access_token`
@@ -97,6 +99,9 @@ _COMPARISON_CALLS = frozenset(
 )
 # The JSONExtract functions take the property key as a string argument, so the key names a field and is not a value.
 _JSON_EXTRACT_PREFIX = "jsonextract"
+_JSON_PATH_CALL = "json_value"
+_JSON_PATH_START = re.compile(r"\s*\$\s*[.\[]")
+_JSON_PATH_PART = re.compile(r"\[([^\[\]]*)\]|([^.\[\]]+)")
 
 # The Signals product masks the same credential shapes in report text, in
 # `products/signals/backend/credential_redaction.py`. Its facade does not expose that module, so the shapes repeat
@@ -137,11 +142,12 @@ _RANDOM_MIN_LETTER_DIGIT_TOUCHES = 6
 _TOKEN = re.compile(rf"[A-Za-z0-9_.+~-]{{{_RANDOM_MIN_CHARS},}}")
 # A shorter known secret matches too much other text, such as a number or a keyword, outside the literal it came from.
 _KNOWN_SECRET_MIN_CHARS = 4
-_HOGQL_STRING_LITERAL = re.compile(r"'(?:[^'\\]|\\.|'')*'")
-# The key of a `key=value` pair in a URL, a connection string or a comment names a field too.
-_PAIR_KEY = re.compile(r"([^\s=&#?;:'\"/(),\[\]]+)=(?!=)")
+_HOGQL_STRING_LITERAL = re.compile(r"'(?:[^'\\]|\\.|'')*'", re.DOTALL)
+# The key of a `key=value` pair in a URL, a connection string or a comment names a field too. The match starts only at
+# the start of a run of key characters, so a long run without `=` costs one scan and not one scan for each character.
+_PAIR_KEY = re.compile(r"(?<![^\s=&#?;:'\"/(),\[\]])([^\s=&#?;:'\"/(),\[\]]+)=(?!=)")
 _WORD = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
-_COMMENT = re.compile(r"--[^\n]*|//[^\n]*|#[^\n]*|/\*.*?\*/", re.DOTALL)
+_COMMENT_START = re.compile(r"--|//|#|/\*")
 _NUMBER = re.compile(r"(?<![\w$.])(?:0[xX][0-9A-Fa-f]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?![\w$])")
 
 
@@ -186,9 +192,60 @@ def _secret_spans(text: str, known: re.Pattern[str] | None = None) -> list[_Span
     )
     kept: list[_Span] = []
     for span in found:
-        if all(span.end <= other.start or span.start >= other.end for other in kept):
-            kept.append(span)
-    return sorted(kept, key=lambda span: span.start)
+        index = bisect_left(kept, span.start, key=lambda other: other.start)
+        after_previous = index == 0 or kept[index - 1].end <= span.start
+        before_next = index == len(kept) or span.end <= kept[index].start
+        if after_previous and before_next:
+            kept.insert(index, span)
+    return kept
+
+
+def _without_comments(text: str) -> str:
+    pieces: list[str] = []
+    cursor = position = 0
+    # A `/*` after the last `*/` opens no comment, so the scan does not look for its end.
+    last_close = text.rfind("*/")
+    while start := _COMMENT_START.search(text, position):
+        if start.group() != "/*":
+            line_end = text.find("\n", start.end())
+            end = len(text) if line_end == -1 else line_end
+        elif start.end() <= last_close:
+            end = text.index("*/", start.end()) + 2
+        else:
+            position = start.start() + 1
+            continue
+        pieces.append(text[cursor : start.start()])
+        cursor = position = end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def _string_literals(text: str) -> list[re.Match[str]]:
+    """The string literals of a text that is not a parsed query, in text order."""
+    literals: list[re.Match[str]] = []
+    position = 0
+    # When one literal does not close, each later quote is an escaped quote inside it, so none of them closes either.
+    while (start := text.find("'", position)) != -1 and (literal := _HOGQL_STRING_LITERAL.match(text, start)):
+        literals.append(literal)
+        position = literal.end()
+    return literals
+
+
+def _json_path_names(texts: Iterable[str]) -> set[str]:
+    """Each part of each text that is a JSON path, such as `auth` and `password` in `$.auth['password']`."""
+    return {
+        (bracketed or part).strip(" '\"")
+        for text in texts
+        if _JSON_PATH_START.match(text)
+        for bracketed, part in _JSON_PATH_PART.findall(text)
+    }
+
+
+def _path_args(node: ast.Call) -> list[ast.Constant]:
+    """The JSON path arguments of a call that takes a path."""
+    if node.name.lower() != _JSON_PATH_CALL:
+        return []
+    return [arg for arg in node.args[1:] if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
 
 
 class _FieldNames(TraversingVisitor):
@@ -212,6 +269,7 @@ class _FieldNames(TraversingVisitor):
             self.names.update(
                 arg.value for arg in node.args if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
             )
+        self.names.update(_json_path_names(arg.value for arg in _path_args(node)))
         super().visit_call(node)
 
     def visit_select_query(self, node: ast.SelectQuery) -> None:
@@ -248,6 +306,7 @@ class _AllFieldNames(TraversingVisitor):
                     self.names.add(arg.value)
                     if id(arg) in keys:
                         self.keys.add(id(arg))
+        self.keys.update(id(arg) for arg in _path_args(node))
         super().visit_call(node)
 
 
@@ -264,6 +323,10 @@ def _json_keys(texts: Iterable[str]) -> set[str]:
         try:
             pending = [json.loads(text)]
         except ValueError:
+            continue
+        except RecursionError:
+            # The keys of a text that nests too deeply stay unread, so the text counts as one with a secret key.
+            keys.add("secret")
             continue
         while pending:
             item = pending.pop()
@@ -299,7 +362,10 @@ class _StringValues(TraversingVisitor):
                 if not isinstance(arg, ast.Constant):
                     self.visit(arg)
             return
-        super().visit_call(node)
+        paths = {id(arg) for arg in _path_args(node)}
+        for arg in node.args:
+            if id(arg) not in paths:
+                self.visit(arg)
 
     def visit_select_query(self, node: ast.SelectQuery) -> None:
         return
@@ -388,6 +454,9 @@ class LiteralMasker:
         # The secrets that a secret rule found, which every query of the run masks. A value that the whole-query rule
         # masks only because its query names a secret field is not one, so an event name stays visible elsewhere.
         self._known: set[str] = set()
+        self._known_pattern: re.Pattern[str] | None = None
+        self._known_in_pattern = 0
+        self._collecting = False
 
     def mask_queries(self, queries: Sequence[str]) -> list[str | None]:
         """Each query with its secrets masked, or None for a query that does not parse.
@@ -410,9 +479,11 @@ class LiteralMasker:
             for value in compared.values:
                 self._placeholder_for(value)
         # A first pass collects the secrets of every query, and the second masks each query with all of them.
+        self._collecting = True
         for sql, item in zip(queries, parsed):
             if item is not None:
                 self._mask_query(sql, *item)
+        self._collecting = False
         return [
             None if item is None else self._mask_known(self._mask_query(sql, *item))
             for sql, item in zip(queries, parsed)
@@ -423,15 +494,18 @@ class LiteralMasker:
 
         Call it after :meth:`mask_queries`, so a value that a query compares with a secret field is known.
         """
-        literals = list(_HOGQL_STRING_LITERAL.finditer(text))
-        outside = _HOGQL_STRING_LITERAL.sub(" ", text)
+        literals = _string_literals(text)
+        contents = [literal.group(0)[1:-1] for literal in literals]
+        starts = [0, *(literal.end() for literal in literals)]
+        ends = [*(literal.start() for literal in literals), len(text)]
+        outside = " ".join(text[start:end] for start, end in zip(starts, ends))
         # The text is not parsed, so each word outside the literals and each literal counts as a field name. That masks
         # more than the query rule, never less.
         every_literal = _names_a_secret(
-            _WORD.findall(outside)
-            + [match.group(0)[1:-1] for match in literals]
-            + list(_pair_keys([text]))
-            + list(_json_keys(match.group(0)[1:-1] for match in literals))
+            {*_WORD.findall(outside), *contents}
+            | _pair_keys([text])
+            | _json_keys(contents)
+            | _json_path_names(contents)
         )
         pieces: list[str] = []
         cursor = 0
@@ -471,12 +545,20 @@ class LiteralMasker:
         return self._mask_spans(value)
 
     def _known_secrets(self) -> re.Pattern[str] | None:
-        secrets = sorted(
-            (secret for secret in self._known if len(secret) >= _KNOWN_SECRET_MIN_CHARS), key=len, reverse=True
-        )
-        if not secrets:
+        # The first pass finds new secrets all the time, and the second pass masks with all of them. So the first pass
+        # does not build the pattern, and a later call builds it again only after a new secret.
+        if self._collecting:
             return None
-        return re.compile(rf"(?<![A-Za-z0-9_])(?:{'|'.join(map(re.escape, secrets))})(?![A-Za-z0-9_])")
+        if self._known_in_pattern != len(self._known):
+            self._known_in_pattern = len(self._known)
+            secrets = sorted(
+                (secret for secret in self._known if len(secret) >= _KNOWN_SECRET_MIN_CHARS), key=len, reverse=True
+            )
+            alternatives = "|".join(map(re.escape, secrets))
+            self._known_pattern = (
+                re.compile(rf"(?<![A-Za-z0-9_])(?:{alternatives})(?![A-Za-z0-9_])") if secrets else None
+            )
+        return self._known_pattern
 
     def _mask_known(self, text: str) -> str:
         """Replace each secret the run knows wherever it appears in ``text``.
@@ -500,7 +582,7 @@ class LiteralMasker:
         """Mask the text between two literals: comments, quoted identifiers, numbers and keywords."""
         if not every_literal:
             return self._mask_spans(text)
-        text = self._mask_spans(_COMMENT.sub("", text))
+        text = self._mask_spans(_without_comments(text))
         # A bare placeholder parses wherever a number does, such as after LIMIT or INTERVAL, and a quoted one does not.
         return _NUMBER.sub(lambda match: self._placeholder_for(match.group(0), known=False), text)
 
@@ -528,7 +610,9 @@ class LiteralMasker:
         constants = _StringConstants(sql)
         constants.visit(node)
         values = [constant.value for constant in constants.constants]
-        every_literal = _names_a_secret(fields.names | _pair_keys([sql, *values]) | _json_keys(values))
+        every_literal = _names_a_secret(
+            fields.names | _pair_keys([sql, *values]) | _json_keys(values) | _json_path_names(values)
+        )
         pieces: list[str] = []
         cursor = 0
         for constant in sorted(constants.constants, key=lambda constant: constant.start or 0):

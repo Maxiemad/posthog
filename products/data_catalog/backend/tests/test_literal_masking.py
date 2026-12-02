@@ -7,6 +7,7 @@ from posthog.hogql.parser import parse_select
 from products.data_catalog.backend.logic.literal_masking import LiteralMasker
 
 EVENTS = "SELECT count() FROM events WHERE "
+LONG = 200_000
 
 
 class TestLiteralMasking(SimpleTestCase):
@@ -201,6 +202,33 @@ class TestLiteralMasking(SimpleTestCase):
                 "properties.url = 'https://example.com/r?q=__masked_secret_1__'",
             ),
             (
+                "a_json_path_to_a_secret_field",
+                "JSON_VALUE(properties, '$.password') = 'hunter22'",
+                "JSON_VALUE(properties, '$.password') = '__masked_secret_1__'",
+            ),
+            (
+                "a_json_path_with_a_secret_key_in_brackets",
+                "JSON_VALUE(properties, '$[\\'password\\']') = 'hunter22'",
+                "JSON_VALUE(properties, '$[\\'password\\']') = '__masked_secret_1__'",
+            ),
+            (
+                "a_json_path_through_a_secret_field",
+                "JSON_VALUE(properties, '$.credentials[0].value') = 'hunter22'",
+                "JSON_VALUE(properties, '$.credentials[0].value') = '__masked_secret_1__'",
+            ),
+            (
+                "a_json_path_to_a_secret_field_behind_an_alias",
+                "JSON_VALUE(properties, path) = 'hunter22'",
+                "JSON_VALUE(properties, path) = '__masked_secret_2__'",
+                "WITH '$.auth.password' AS path SELECT count() FROM events WHERE ",
+                "WITH '__masked_secret_1__' AS path SELECT count() FROM events WHERE ",
+            ),
+            (
+                "a_json_path_to_a_token_count_stays",
+                "JSON_VALUE(properties, '$.usage.input_tokens') = '100'",
+                None,
+            ),
+            (
                 "a_secret_key_inside_a_json_literal",
                 "event = 'login' AND properties.payload = '{\"password\":\"hunter22\"}'",
                 "event = '__masked_secret_1__' AND properties.payload = '__masked_secret_2__'",
@@ -259,6 +287,26 @@ class TestLiteralMasking(SimpleTestCase):
             "event = '__masked_secret_3__' AND properties.password = '__masked_secret_1__' "
             "AND properties.token = __masked_secret_2__"
         )
+
+    @parameterized.expand(
+        [
+            ("a_run_without_an_equals_sign", "a" * LONG + " password = 'hunter22'", "a" * LONG + " password = '{}'"),
+            ("comment_starts_without_an_end", "/* " * LONG + "password = 'hunter22'", "/* " * LONG + "password = '{}'"),
+            (
+                "escaped_quotes_without_an_end",
+                "password = 'hunter22' and '" + "\\'" * LONG,
+                "password = '{}' and '" + "\\'" * LONG,
+            ),
+            ("json_that_nests_too_deeply_to_read", "payload = '" + "[" * LONG + "'", "payload = '{}'"),
+        ]
+    )
+    def test_a_long_text_is_masked_to_its_end(self, _name: str, text: str, expected: str) -> None:
+        assert LiteralMasker().mask_text(text) == expected.format("__masked_secret_1__")
+
+    def test_a_long_run_of_underscores_does_not_hide_a_made_up_placeholder(self) -> None:
+        text = "_" * LONG + " masked_secret_9__"
+
+        assert LiteralMasker().unknown_placeholders(text) == ["masked_secret_9__"]
 
     @parameterized.expand(
         [

@@ -2,3 +2,11 @@
 # Each [[exception]] needs rule, match, reason, owners, scope ("prod" or "test") and review_by.
 # An exception that matches no finding fails the check. `hoglint help hook` says when to add one.
 schema = 1
+
+[[exception]]
+rule = "no-new-package-cycles"
+match = { "src.package" = "workflows", "dst.package" = "experiments" }
+reason = "Workflow A/B test steps run on Experiments: publishing creates and launches the experiment, and an hourly job ships its winner. Experiments already reaches workflows through many products, so any import from workflows into experiments closes a cycle."
+owners = ["team-workflows"]
+scope = "prod"
+review_by = 2027-06-30

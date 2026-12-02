@@ -122,6 +122,7 @@ export function NotebookAppBuilder({ shortId }: { shortId: string }): JSX.Elemen
     }
     const prompt = editable && (
         <NotebookCanvasPrompt
+            shortId={shortId}
             key={JSON.stringify([shortId, canvas?.node_id])}
             requestRevision={JSON.stringify([savedNotebook.app_revision, savedNotebook.version])}
             hasLayout={!emptyApp}

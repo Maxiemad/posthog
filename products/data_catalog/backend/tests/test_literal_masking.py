@@ -234,6 +234,102 @@ class TestLiteralMasking(SimpleTestCase):
                 None,
             ),
             (
+                "a_binary_number",
+                "properties.token = 0b101111000110000101001110",
+                "properties.token = __masked_secret_1__",
+            ),
+            (
+                "a_number_with_a_leading_dot",
+                "properties.token = .12345678",
+                "properties.token = __masked_secret_1__",
+            ),
+            (
+                "a_number_with_a_leading_dot_and_exponent",
+                "properties.token = .5E-3",
+                "properties.token = __masked_secret_1__",
+            ),
+            (
+                "a_number_with_a_trailing_dot",
+                "properties.token = 12345678.",
+                "properties.token = __masked_secret_1__",
+            ),
+            (
+                "a_number_with_a_hexadecimal_float",
+                "properties.token = 0x1.8p3",
+                "properties.token = __masked_secret_1__",
+            ),
+            (
+                "a_number_with_a_plus_sign",
+                "properties.token = +12345678",
+                "properties.token = __masked_secret_1__",
+            ),
+            (
+                "a_number_that_touches_a_keyword",
+                "properties.token = 12345678AND event = 'login'",
+                "properties.token = __masked_secret_1__ AND event = '__masked_secret_2__'",
+            ),
+            (
+                "a_secret_key_in_a_map",
+                "toJSONString(map('password', 'hunter22')) = properties.p",
+                "toJSONString(map('__masked_secret_2__', '__masked_secret_1__')) = properties.p",
+            ),
+            (
+                "a_secret_key_in_a_map_from_arrays",
+                "mapFromArrays(['password'], ['hunter22']) = properties.p",
+                "mapFromArrays(['__masked_secret_1__'], ['__masked_secret_2__']) = properties.p",
+            ),
+            (
+                "a_secret_key_in_a_dictionary",
+                "properties.p = {'password': 'hunter22'}",
+                "properties.p = {'__masked_secret_2__': '__masked_secret_1__'}",
+            ),
+            (
+                "a_secret_key_in_a_pair",
+                "properties.p = ('password', 'hunter22')",
+                "properties.p = ('__masked_secret_1__', '__masked_secret_2__')",
+            ),
+            (
+                "a_secret_key_in_a_list_of_pairs",
+                "(event, properties.v) IN (('password', 'hunter22'), ('a', 'b'))",
+                "(event, properties.v) IN (('__masked_secret_1__', '__masked_secret_2__'), ('__masked_secret_3__', '__masked_secret_4__'))",
+            ),
+            (
+                "a_secret_key_in_zipped_arrays",
+                "arrayZip(['password'], ['hunter22']) = properties.p",
+                "arrayZip(['__masked_secret_1__'], ['__masked_secret_2__']) = properties.p",
+            ),
+            (
+                "a_secret_key_as_a_function_argument",
+                "extractURLParameter(properties.url, 'password') = 'hunter22'",
+                "extractURLParameter(properties.url, 'password') = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_key_in_a_json_check",
+                "JSONHas(properties, 'password') AND properties.v = 'hunter22'",
+                "JSONHas(properties, 'password') AND properties.v = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_key_before_a_colon_in_a_text",
+                "properties.body = 'user: ann, password: hunter22'",
+                "properties.body = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_key_in_brackets_in_a_text",
+                "properties.body = 'user[password]=hunter22'",
+                "properties.body = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_key_in_a_comment_before_a_colon",
+                "event = 'login' -- password: hunter22",
+                "event = '__masked_secret_1__' ",
+            ),
+            (
+                "secret_words_in_lists_and_labels_stay",
+                "event IN ('reset_password', 'login') AND has(['forgot_password'], event) "
+                "AND if(event = 'login', 'password', 'token') = properties.kind AND properties.plan = 'pro'",
+                None,
+            ),
+            (
                 "a_secret_key_inside_a_json_literal",
                 "event = 'login' AND properties.payload = '{\"password\":\"hunter22\"}'",
                 "event = '__masked_secret_1__' AND properties.payload = '__masked_secret_2__'",
@@ -275,6 +371,24 @@ class TestLiteralMasking(SimpleTestCase):
         )
         assert measure == "count() on events where properties.api_key = '__masked_secret_1__'"
         assert numeric_measure == "count() on events where properties.token = __masked_secret_4__"
+
+    @parameterized.expand(
+        [
+            ("number", "properties.token = .98765", "properties.code = .98765", "properties.code = {}"),
+            (
+                "value_of_a_map",
+                "toJSONString(map('api_key', 'hunter22')) = properties.p",
+                "properties.note = 'hunter22'",
+                "properties.note = '{}'",
+            ),
+        ]
+    )
+    def test_a_secret_of_one_query_is_masked_in_a_query_without_a_secret_field(
+        self, _name: str, secret: str, neutral: str, expected: str
+    ) -> None:
+        masked, _ = LiteralMasker().mask_queries([EVENTS + neutral, EVENTS + secret])
+
+        assert masked == EVENTS + expected.format("__masked_secret_1__")
 
     def test_a_secret_crosses_queries_and_a_value_masked_only_by_the_whole_query_rule_does_not(self) -> None:
         masker = LiteralMasker()

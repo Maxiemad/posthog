@@ -43,7 +43,7 @@ your answer needs such a value, copy its placeholder exactly. Do not change a pl
 one."""
 
 # Raise this when the masker starts to mask more, so a run drafts again each measure that an older masker let through.
-MASKING_VERSION = 8
+MASKING_VERSION = 9
 
 # A name names a secret field when its last word, or its last words joined, is one of these or its plural. Words split
 # at each separator and where a capital follows a lowercase letter, so `api_key`, `apiKey`, `x-api-key`, `access_token`
@@ -97,9 +97,21 @@ _COMPARISON_CALLS = frozenset(
         "multimatchany",
     }
 )
-# The JSONExtract functions take the property key as a string argument, so the key names a field and is not a value.
-_JSON_EXTRACT_PREFIX = "jsonextract"
-_JSON_PATH_CALL = "json_value"
+# These functions take a key, or a JSON path, as a string argument after the first one, so it names a field and is not a
+# value.
+_KEY_ARGUMENT_CALL = re.compile(
+    r"json|simplejson|visitparam|tupleelement|mapcontains|dictget|(?:extract|cut)urlparameter"
+)
+# These functions build key and value pairs, so each of their strings can be a key.
+_PAIR_CALL = re.compile(r"map|tuple|arrayzip")
+_LIST_OPERATORS = frozenset(
+    {
+        ast.CompareOperationOp.In,
+        ast.CompareOperationOp.NotIn,
+        ast.CompareOperationOp.GlobalIn,
+        ast.CompareOperationOp.GlobalNotIn,
+    }
+)
 _JSON_PATH_START = re.compile(r"\s*\$\s*[.\[]")
 _JSON_PATH_PART = re.compile(r"\[([^\[\]]*)\]|([^.\[\]]+)")
 
@@ -148,6 +160,13 @@ _HOGQL_STRING_LITERAL = re.compile(r"'(?:[^'\\]|\\.|'')*'", re.DOTALL)
 # The key of a `key=value` pair in a URL, a connection string or a comment names a field too. The match starts only at
 # the start of a run of key characters, so a long run without `=` costs one scan and not one scan for each character.
 _PAIR_KEY = re.compile(r"(?<![^\s=&#?;:'\"/(),\[\]])([^\s=&#?;:'\"/(),\[\]]+)=(?!=)")
+# The key of a pair inside a literal or a comment, such as `password: x`, `"password":"x"`, `user[password]=x` or
+# `<password>x`. It starts only at the start of a run too.
+_TEXT_KEY = re.compile(
+    r"(?<![^\s=&#?;:'\"/(),\[\]<>{}!|\\])([^\s=&#?;:'\"/(),\[\]<>{}!|\\]+)(?:[\]'\"\\]{0,3}\s{0,3}[=:]|>)"
+)
+_NUMBER_LITERAL = re.compile(r"[+-]?\s*\.?[0-9][\w.+-]*")
+_WORD_CHARACTER = re.compile(r"[\w$]")
 _WORD = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
 _COMMENT_START = re.compile(r"--|//|#|/\*")
 _NUMBER = re.compile(r"(?<![\w$.])(?:0[xX][0-9A-Fa-f]+|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?![\w$])")
@@ -202,9 +221,9 @@ def _secret_spans(text: str, known: re.Pattern[str] | None = None) -> list[_Span
     return kept
 
 
-def _without_comments(text: str) -> str:
-    pieces: list[str] = []
-    cursor = position = 0
+def _comment_spans(text: str) -> list[_Span]:
+    spans: list[_Span] = []
+    position = 0
     # A `/*` after the last `*/` opens no comment, so the scan does not look for its end.
     last_close = text.rfind("*/")
     while start := _COMMENT_START.search(text, position):
@@ -216,8 +235,17 @@ def _without_comments(text: str) -> str:
         else:
             position = start.start() + 1
             continue
-        pieces.append(text[cursor : start.start()])
-        cursor = position = end
+        spans.append(_Span(start=start.start(), end=end))
+        position = end
+    return spans
+
+
+def _without_comments(text: str) -> str:
+    pieces: list[str] = []
+    cursor = 0
+    for span in _comment_spans(text):
+        pieces.append(text[cursor : span.start])
+        cursor = span.end
     pieces.append(text[cursor:])
     return "".join(pieces)
 
@@ -243,11 +271,8 @@ def _json_path_names(texts: Iterable[str]) -> set[str]:
     }
 
 
-def _path_args(node: ast.Call) -> list[ast.Constant]:
-    """The JSON path arguments of a call that takes a path."""
-    if node.name.lower() != _JSON_PATH_CALL:
-        return []
-    return [arg for arg in node.args[1:] if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
+def _strings(nodes: Iterable[ast.Expr]) -> list[ast.Constant]:
+    return [node for node in nodes if isinstance(node, ast.Constant) and isinstance(node.value, str)]
 
 
 class _FieldNames(TraversingVisitor):
@@ -267,11 +292,9 @@ class _FieldNames(TraversingVisitor):
         self.visit(node.array)
 
     def visit_call(self, node: ast.Call) -> None:
-        if node.name.lower().startswith(_JSON_EXTRACT_PREFIX):
-            self.names.update(
-                arg.value for arg in node.args if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
-            )
-        self.names.update(_json_path_names(arg.value for arg in _path_args(node)))
+        if _KEY_ARGUMENT_CALL.match(node.name.lower()):
+            keys = [arg.value for arg in _strings(node.args)]
+            self.names.update(keys, _json_path_names(keys))
         super().visit_call(node)
 
     def visit_select_query(self, node: ast.SelectQuery) -> None:
@@ -282,13 +305,14 @@ class _FieldNames(TraversingVisitor):
 
 
 class _AllFieldNames(TraversingVisitor):
-    """The names of every field that a query reads, in each path part and in each subquery, and the constants that
-    are property keys."""
+    """The names of every field that a query reads, in each path part and in each subquery, the string keys of each key
+    and value pair, and the constants that are property keys."""
 
     def __init__(self) -> None:
         super().__init__()
         self.names: set[str] = set()
         self.keys: set[int] = set()
+        self._lists: set[int] = set()
 
     def visit_field(self, node: ast.Field) -> None:
         self.names.update(part for part in node.chain if isinstance(part, str))
@@ -299,21 +323,41 @@ class _AllFieldNames(TraversingVisitor):
             self.keys.add(id(node.property))
         super().visit_array_access(node)
 
+    def visit_compare_operation(self, node: ast.CompareOperation) -> None:
+        # The right side of `event IN ('reset_password', 'login')` is a list of values and not a pair.
+        if node.op in _LIST_OPERATORS:
+            self._lists.add(id(node.right))
+        super().visit_compare_operation(node)
+
+    def visit_tuple(self, node: ast.Tuple) -> None:
+        if id(node) not in self._lists:
+            self.names.update(item.value for item in _strings(node.exprs))
+        super().visit_tuple(node)
+
+    def visit_dict(self, node: ast.Dict) -> None:
+        self.names.update(key.value for key in _strings(key for key, _ in node.items))
+        super().visit_dict(node)
+
     def visit_call(self, node: ast.Call) -> None:
-        if node.name.lower().startswith(_JSON_EXTRACT_PREFIX):
+        name = node.name.lower()
+        if name in _COMPARISON_CALLS:
+            self._lists.update(id(arg) for arg in node.args)
+        elif _KEY_ARGUMENT_CALL.match(name):
+            self.names.update(arg.value for arg in _strings(node.args[1:]))
             # The last argument of a call with several can be a default value or a return type, which is not a key.
-            keys = {id(arg) for arg in (node.args[1:-1] if len(node.args) > 2 else node.args[1:])}
-            for arg in node.args[1:]:
-                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
-                    self.names.add(arg.value)
-                    if id(arg) in keys:
-                        self.keys.add(id(arg))
-        self.keys.update(id(arg) for arg in _path_args(node))
+            self.keys.update(id(arg) for arg in _strings(node.args[1:-1] if len(node.args) > 2 else node.args[1:]))
+        elif _PAIR_CALL.match(name):
+            for items in (node.args, *(arg.exprs for arg in node.args if isinstance(arg, ast.Array))):
+                self.names.update(item.value for item in _strings(items))
         super().visit_call(node)
 
 
 def _pair_keys(texts: Iterable[str]) -> set[str]:
     return {unquote(key) for text in texts for key in _PAIR_KEY.findall(text)}
+
+
+def _text_keys(texts: Iterable[str]) -> set[str]:
+    return {key for text in texts for variant in {text, unquote(text)} for key in _TEXT_KEY.findall(variant)}
 
 
 def _json_keys(texts: Iterable[str]) -> set[str]:
@@ -340,33 +384,37 @@ def _json_keys(texts: Iterable[str]) -> set[str]:
     return keys
 
 
-class _StringValues(TraversingVisitor):
-    """The string and integer constants of an expression that are values, outside any subquery, as text. A property
-    key is not a value."""
+def _number_text(sql: str, node: ast.Constant) -> str | None:
+    """The text of a number literal as the query spells it, or None for any other constant."""
+    if isinstance(node.value, bool) or not isinstance(node.value, int | float) or node.start is None:
+        return None
+    text = sql[node.start : node.end]
+    return text if _NUMBER_LITERAL.fullmatch(text) else None
 
-    def __init__(self) -> None:
+
+class _LiteralValues(TraversingVisitor):
+    """The string and number constants of an expression that are values, outside any subquery, as text. A property key
+    is not a value."""
+
+    def __init__(self, sql: str) -> None:
         super().__init__()
+        self._sql = sql
         self.values: list[str] = []
 
     def visit_constant(self, node: ast.Constant) -> None:
         if isinstance(node.value, str):
             self.values.append(node.value)
-        # A numeric PIN or key is a secret too, and the text of an integer is how the query and a draft spell it.
-        elif isinstance(node.value, int) and not isinstance(node.value, bool):
-            self.values.append(str(node.value))
+        # A numeric PIN or key is a secret too. Another query can spell it as this one, and a draft as a decimal number.
+        elif number := _number_text(self._sql, node):
+            self.values.extend([number, str(node.value)])
 
     def visit_array_access(self, node: ast.ArrayAccess) -> None:
         self.visit(node.array)
 
     def visit_call(self, node: ast.Call) -> None:
-        if node.name.lower().startswith(_JSON_EXTRACT_PREFIX):
-            for arg in node.args:
-                if not isinstance(arg, ast.Constant):
-                    self.visit(arg)
-            return
-        paths = {id(arg) for arg in _path_args(node)}
+        keys = {id(arg) for arg in _strings(node.args)} if _KEY_ARGUMENT_CALL.match(node.name.lower()) else set()
         for arg in node.args:
-            if id(arg) not in paths:
+            if id(arg) not in keys:
                 self.visit(arg)
 
     def visit_select_query(self, node: ast.SelectQuery) -> None:
@@ -388,10 +436,11 @@ def _names_a_secret(field_names: Iterable[str]) -> bool:
 
 
 class _ComparedWithSecretFields(TraversingVisitor):
-    """The string values that a query compares with a secret field, in query order."""
+    """The values that a query compares with a secret field or pairs with a secret key, in query order."""
 
-    def __init__(self) -> None:
+    def __init__(self, sql: str) -> None:
         super().__init__()
+        self._sql = sql
         self.values: list[str] = []
 
     def visit_compare_operation(self, node: ast.CompareOperation) -> None:
@@ -409,7 +458,24 @@ class _ComparedWithSecretFields(TraversingVisitor):
     def visit_call(self, node: ast.Call) -> None:
         if node.name.lower() in _COMPARISON_CALLS:
             self._compare(node.args)
+        elif node.name.lower() == "map":
+            self._pair(zip(node.args[::2], node.args[1::2]))
         super().visit_call(node)
+
+    def visit_dict(self, node: ast.Dict) -> None:
+        self._pair(node.items)
+        super().visit_dict(node)
+
+    def _pair(self, pairs: Iterable[tuple[ast.Expr, ast.Expr]]) -> None:
+        for key, value in pairs:
+            if _names_a_secret(name.value for name in _strings([key])):
+                self._add(value)
+
+    def _add(self, operand: ast.Expr) -> None:
+        values = _LiteralValues(self._sql)
+        values.visit(operand)
+        # An empty value or a bare wildcard, as in `token != ''`, tests for presence and holds no secret.
+        self.values.extend(value for value in values.values if value.strip("% "))
 
     def _compare(self, operands: Sequence[ast.Expr]) -> None:
         names = []
@@ -420,31 +486,32 @@ class _ComparedWithSecretFields(TraversingVisitor):
         for index, operand in enumerate(operands):
             if not _names_a_secret(name for other in range(len(operands)) if other != index for name in names[other]):
                 continue
-            values = _StringValues()
-            values.visit(operand)
-            # An empty value or a bare wildcard, as in `token != ''`, tests for presence and holds no secret.
-            self.values.extend(value for value in values.values if value.strip("% "))
+            self._add(operand)
 
 
-class _StringConstants(TraversingVisitor):
-    """Each string constant of a query that sits on a quoted literal or on the text of a template string."""
+class _Literals(TraversingVisitor):
+    """Each number literal of a query, and each string constant that sits on a quoted literal or on the text of a
+    template string."""
 
     def __init__(self, sql: str) -> None:
         super().__init__()
         self._sql = sql
-        self.constants: list[ast.Constant] = []
+        self.strings: list[ast.Constant] = []
+        self.numbers: list[ast.Constant] = []
         self.template_texts: set[int] = set()
 
     def visit_constant(self, node: ast.Constant) -> None:
+        if _number_text(self._sql, node):
+            self.numbers.append(node)
         if not isinstance(node.value, str) or node.start is None or node.end is None:
             return
         before, after = self._sql[max(node.start - 2, 0) : node.start], self._sql[node.end : node.end + 1]
         # The parser places a template string's text without its quotes, between `f'` or `}` and `'` or `{`. Any other
         # constant without quotes comes from other syntax and has no literal of its own to replace.
         if self._sql[node.start : node.start + 1] == "'" and self._sql[node.end - 1 : node.end] == "'":
-            self.constants.append(node)
+            self.strings.append(node)
         elif (before.lower() == "f'" or before.endswith("}")) and after in ("'", "{"):
-            self.constants.append(node)
+            self.strings.append(node)
             self.template_texts.add(id(node))
 
 
@@ -476,7 +543,7 @@ class LiteralMasker:
             fields = _AllFieldNames()
             fields.visit(node)
             parsed.append((node, fields))
-            compared = _ComparedWithSecretFields()
+            compared = _ComparedWithSecretFields(sql)
             compared.visit(node)
             for value in compared.values:
                 self._placeholder_for(value)
@@ -506,6 +573,7 @@ class LiteralMasker:
         every_literal = _names_a_secret(
             {*_WORD.findall(outside), *contents}
             | _pair_keys([text])
+            | _text_keys(contents)
             | _json_keys(contents)
             | _json_path_names(contents)
         )
@@ -585,7 +653,6 @@ class LiteralMasker:
         if not every_literal:
             return self._mask_spans(text)
         text = self._mask_spans(_without_comments(text))
-        # A bare placeholder parses wherever a number does, such as after LIMIT or INTERVAL, and a quoted one does not.
         return _NUMBER.sub(lambda match: self._placeholder_for(match.group(0), known=False), text)
 
     def _mask_literal(self, literal: str, every_literal: bool = False) -> str:
@@ -609,27 +676,44 @@ class LiteralMasker:
         return self._mask_spans(text)
 
     def _mask_query(self, sql: str, node: ast.SelectQuery | ast.SelectSetQuery, fields: _AllFieldNames) -> str:
-        constants = _StringConstants(sql)
-        constants.visit(node)
-        values = [constant.value for constant in constants.constants]
+        literals = _Literals(sql)
+        literals.visit(node)
+        strings = sorted(literals.strings, key=lambda string: string.start or 0)
+        values = [string.value for string in strings]
+        starts = [0, *(string.end or 0 for string in strings)]
+        ends = [*(string.start or 0 for string in strings), len(sql)]
+        between = [sql[start:end] for start, end in zip(starts, ends)]
+        comments = [text[span.start : span.end] for text in between for span in _comment_spans(text)]
         every_literal = _names_a_secret(
-            fields.names | _pair_keys([sql, *values]) | _json_keys(values) | _json_path_names(values)
+            fields.names
+            | _pair_keys([sql])
+            | _text_keys([*values, *comments])
+            | _json_keys(values)
+            | _json_path_names(values)
         )
+        if every_literal:
+            strings = sorted([*strings, *literals.numbers], key=lambda literal: literal.start or 0)
         pieces: list[str] = []
         cursor = 0
-        for constant in sorted(constants.constants, key=lambda constant: constant.start or 0):
-            start, end = constant.start or 0, constant.end or 0
+        for literal in strings:
+            start, end = literal.start or 0, literal.end or 0
             if start < cursor:
                 continue
             # Comments and quoted identifiers sit between the literals, and they can hold a secret too.
             pieces.append(self._mask_between(sql[cursor:start], every_literal))
             # A property key names the field, so it stays, and the draft can still read the field.
-            mask_all = every_literal and id(constant) not in fields.keys
-            if id(constant) in constants.template_texts:
-                pieces.append(self._mask_template_text(constant.value, sql[start:end], mask_all))
+            mask_all = every_literal and id(literal) not in fields.keys
+            if not isinstance(literal.value, str):
+                # A bare placeholder parses wherever a number does, such as after LIMIT, and a quoted one does not.
+                # A number can touch a keyword, as in `5AND`, and a placeholder cannot.
+                before = " " if _WORD_CHARACTER.match(sql[start - 1 : start]) else ""
+                after = " " if _WORD_CHARACTER.match(sql[end : end + 1]) else ""
+                pieces.append(before + self._placeholder_for(sql[start:end], known=False) + after)
+            elif id(literal) in literals.template_texts:
+                pieces.append(self._mask_template_text(literal.value, sql[start:end], mask_all))
             else:
-                masked = self._mask_value(constant.value, mask_all)
-                pieces.append(sql[start:end] if masked == constant.value else escape_hogql_string(masked))
+                masked = self._mask_value(literal.value, mask_all)
+                pieces.append(sql[start:end] if masked == literal.value else escape_hogql_string(masked))
             cursor = end
         pieces.append(self._mask_between(sql[cursor:], every_literal))
         return "".join(pieces)

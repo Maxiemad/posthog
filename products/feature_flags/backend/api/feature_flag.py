@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any, NoReturn, Optional, cast
 
 from django.conf import settings
 from django.contrib.postgres.aggregates import ArrayAgg
-from django.core.exceptions import FieldDoesNotExist
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Prefetch, Q, QuerySet, deletion
 from django.http.request import RawPostDataException
@@ -324,7 +323,7 @@ _NO_STORED_VALUE = object()
 
 
 def _stale_check_comparable(field: str, value: object) -> object:
-    """The form in which the stale-write check compares a submitted, original or stored value of ``field``.
+    """The form in which the stale-write check compares a submitted or original value of ``field``.
 
     Tags and dashboard links are sets, so a reordered list is not a change. Tag names are compared the way
     they are stored, so a change of case alone is not a change either. ``original_flag`` is client JSON, so
@@ -333,27 +332,30 @@ def _stale_check_comparable(field: str, value: object) -> object:
     if not isinstance(value, list):
         return value
     if field == "tags":
-        return set(tagify_filter(value))
+        return normalize_tag_names([tag for tag in value if isinstance(tag, str)])
     if field == "analytics_dashboards":
         return {str(dashboard_id) for dashboard_id in value}
     return value
 
 
-def _stored_value_for_stale_check(instance: FeatureFlag, field: str) -> object:
-    """The stored value of ``field``, read the way the serializer reads it, or ``_NO_STORED_VALUE``.
+def _unchanged_from_original(field: str, value: object, original_flag: dict) -> bool:
+    return field in original_flag and _stale_check_comparable(field, value) == _stale_check_comparable(
+        field, original_flag[field]
+    )
 
-    Tags and dashboard links live in other tables. Any other field must be a column of the flag row, because
-    only a column holds a value to compare. A write-only serializer field has no stored value.
+
+def _stored_value_for_stale_check(instance: FeatureFlag, field: str) -> object:
+    """The stored value of ``field`` in the form ``_stale_check_comparable`` gives, or ``_NO_STORED_VALUE``.
+
+    Tags and dashboard links live in other tables and are read the way the serializer reads them. Any other
+    field must be a column of the flag row, because only a column holds a value to compare. A write-only
+    serializer field has no stored value.
     """
     if field == "tags":
-        return list(current_tag_names(instance))
+        return normalize_tag_names(current_tag_names(instance))
     if field == "analytics_dashboards":
-        return list(instance.analytics_dashboards.values_list("id", flat=True))
-    try:
-        model_field = FeatureFlag._meta.get_field(field)
-    except FieldDoesNotExist:
-        return _NO_STORED_VALUE
-    if not model_field.concrete or model_field.many_to_many:
+        return {str(dashboard_id) for dashboard_id in instance.analytics_dashboards.values_list("id", flat=True)}
+    if field not in {model_field.name for model_field in FeatureFlag._meta.concrete_fields}:
         return _NO_STORED_VALUE
     return getattr(instance, field)
 
@@ -3230,8 +3232,7 @@ class FeatureFlagSerializer(
         return {
             field: new_value
             for field, new_value in validated_data.items()
-            if field not in original_flag
-            or _stale_check_comparable(field, new_value) != _stale_check_comparable(field, original_flag[field])
+            if not _unchanged_from_original(field, new_value, original_flag)
         }
 
     def _get_conflicting_changes(
@@ -3256,18 +3257,14 @@ class FeatureFlagSerializer(
 
         conflicts = []
         for field, new_value in validated_data.items():
-            if field not in original_flag:
-                continue
-            original = _stale_check_comparable(field, original_flag[field])
-            submitted = _stale_check_comparable(field, new_value)
-            if submitted == original:
+            if field not in original_flag or _unchanged_from_original(field, new_value, original_flag):
                 continue
             stored = _stored_value_for_stale_check(current_instance, field)
             if stored is _NO_STORED_VALUE:
                 continue
-            stored = _stale_check_comparable(field, stored)
             # The original value differs from the stored one when another writer changed the field.
-            if original != stored and submitted != stored:
+            original = _stale_check_comparable(field, original_flag[field])
+            if original != stored and _stale_check_comparable(field, new_value) != stored:
                 conflicts.append(field)
         return conflicts
 

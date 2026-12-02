@@ -175,6 +175,48 @@ class TestLiteralMasking(SimpleTestCase):
                 "OR properties.secrets = '__masked_secret_3__'",
             ),
             (
+                "a_secret_name_before_key",
+                "properties.secret_key = 'hunter22'",
+                "properties.secret_key = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_name_before_value_in_camel_case",
+                "properties.secretValue = 'hunter22'",
+                "properties.secretValue = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_name_before_field",
+                "properties.password_field = 'hunter22'",
+                "properties.password_field = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_access_key",
+                "properties.secret_access_key = 'hunter22'",
+                "properties.secret_access_key = '__masked_secret_1__'",
+            ),
+            (
+                "a_secret_name_before_two_words",
+                "properties.token_hash_values = 'hunter22'",
+                "properties.token_hash_values = '__masked_secret_1__'",
+            ),
+            (
+                "a_passcode",
+                "properties.passcode = 'hunter22'",
+                "properties.passcode = '__masked_secret_1__'",
+            ),
+            (
+                "a_one_time_password",
+                "properties.otp_code = 'hunter22'",
+                "properties.otp_code = '__masked_secret_1__'",
+            ),
+            (
+                "names_that_only_look_like_compound_secret_names_stay",
+                "event = 'secret_santa_signup' AND properties.kind = 'secret_key' AND properties.secret_santa = 'yes' "
+                "AND properties.pin = 1234 AND properties.auth = 'sso' AND properties.token_type = 'bearer' "
+                "AND properties.sort_key = 'name' AND properties.country_code = 'NL' AND properties.cookie_consent = 'all'",
+                None,
+            ),
+            (
                 "token_counts_are_not_secret_fields",
                 "event = '$ai_generation' AND properties.$ai_input_tokens > 100 AND properties.$ai_output_tokens > 5 "
                 "AND properties.input_tokens > 1 AND properties.prompt_tokens > 2 AND properties.token_count > 3",

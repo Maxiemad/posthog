@@ -43,11 +43,12 @@ your answer needs such a value, copy its placeholder exactly. Do not change a pl
 one."""
 
 # Raise this when the masker starts to mask more, so a run drafts again each measure that an older masker let through.
-MASKING_VERSION = 9
+MASKING_VERSION = 10
 
 # A name names a secret field when its last word, or its last words joined, is one of these or its plural. Words split
 # at each separator and where a capital follows a lowercase letter, so `api_key`, `apiKey`, `x-api-key`, `access_token`
-# and `passwords` match. A count, such as `token_count`, does not match.
+# and `passwords` match. A count, such as `token_count`, does not match. `pin` and `auth` stay out, because they also name
+# ordinary things.
 _SINGULAR_SECRET_NAMES = frozenset(
     {
         "token",
@@ -56,7 +57,10 @@ _SINGULAR_SECRET_NAMES = frozenset(
         "passwd",
         "passphrase",
         "pwd",
+        "passcode",
+        "otp",
         "apikey",
+        "accesskey",
         "privatekey",
         "credential",
         "authorization",
@@ -66,6 +70,10 @@ _SINGULAR_SECRET_NAMES = frozenset(
 # `tokens` stays out, because LLM token counts such as `$ai_input_tokens` and `prompt_tokens` end in it.
 _SECRET_NAMES = _SINGULAR_SECRET_NAMES | {f"{name}s" for name in _SINGULAR_SECRET_NAMES - {"token"}}
 _LONGEST_SECRET_NAME_WORDS = 2
+# A name such as `secret_key`, `secretValue` or `password_field` still holds the secret that the words before name.
+_SECRET_HOLDER_WORDS = frozenset(
+    word + plural for word in ("key", "value", "field", "code", "text", "string") for plural in ("", "s")
+) | {"hash", "hashes"}
 _NAME_WORD_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _NAME_WORD_SEPARATOR = re.compile(r"[^a-z0-9]+")
 # HogQL takes function names in any case, so the names are compared in lowercase.
@@ -426,9 +434,12 @@ class _LiteralValues(TraversingVisitor):
 
 def _is_secret_name(name: str) -> bool:
     words = [word for word in _NAME_WORD_SEPARATOR.split(_NAME_WORD_BOUNDARY.sub("_", name).lower()) if word]
-    return any(
-        "".join(words[-count:]) in _SECRET_NAMES for count in range(1, min(len(words), _LONGEST_SECRET_NAME_WORDS) + 1)
-    )
+    while words:
+        if any("".join(words[-count:]) in _SECRET_NAMES for count in range(1, _LONGEST_SECRET_NAME_WORDS + 1)):
+            return True
+        if words.pop() not in _SECRET_HOLDER_WORDS:
+            return False
+    return False
 
 
 def _names_a_secret(field_names: Iterable[str]) -> bool:

@@ -8,6 +8,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from posthog.egress.limiter.policies import Priority
 from posthog.exceptions_capture import capture_exception
+from posthog.models.integration import GitHubIntegration
 from posthog.models.team import Team
 
 from products.tasks.backend.facade import api as tasks_facade
@@ -22,6 +23,7 @@ from .caps import (
     daily_run_cap_reached,
     in_flight_writer_run_count,
 )
+from .facts_store import available_facts
 from .grounding import read_source_diff
 from .launch import rules_file_paths, start_writer
 from .pull_requests import (
@@ -126,6 +128,10 @@ def launch_request(
         return IntakeOutcome(status="capped")
     listed_open_count = len(open_pull_requests)
     source_change = source_change_of(request)
+    change_github = source_github(team_id, source_change, writer.docs_repository)
+    facts = available_facts(
+        team, writer, source_change, facts_github=lambda: facts_github(writer), source_github=change_github
+    )
     try:
         task_id = start_writer(
             request,
@@ -133,8 +139,10 @@ def launch_request(
             team=team,
             writer=writer,
             base_sha=base_sha,
-            source_diff=read_source_diff(source_github(team_id, source_change, writer.docs_repository), source_change),
+            source_diff=read_source_diff(change_github, source_change),
             rules_text_by_path=rules_text_by_path,
+            product_slug=None if facts is None else facts.product_slug,
+            facts_base_sha=None if facts is None else facts.base_sha,
             before_task_create=lambda: admit_launch(writer, listed_open_count, request, replacing_task_id),
         )
     except WriterCapReached:
@@ -244,6 +252,12 @@ def docs_base_sha(writer: WriterSettings) -> str | None:
     if github is None:
         return None
     return docs_branch_head(github, writer.docs_repository)
+
+
+def facts_github(writer: WriterSettings) -> GitHubIntegration | None:
+    if not writer.facts_repository:
+        return None
+    return docs_github(writer.team_id, writer.facts_repository.split("/", 1)[0], priority=Priority.NORMAL)
 
 
 def docs_rules_texts(writer: WriterSettings, base_sha: str, rules_paths: frozenset[str]) -> dict[str, str]:

@@ -223,7 +223,6 @@ def build_derived_launch_artifacts(config: DerivedLaunchConfig) -> DerivedLaunch
     )
     run_token = hashlib.sha256(config.dedupe_id.encode("utf-8")).hexdigest()[:12]
     facts_head_branch = f"knowledge-writer/facts-{config.product_slug}-{run_token}"
-    docs_head_branch = f"knowledge-writer/docs-{run_token}"
 
     extra_run_state: dict[str, object] = {
         "overlap_clone_boot_enabled": False,
@@ -245,7 +244,6 @@ def build_derived_launch_artifacts(config: DerivedLaunchConfig) -> DerivedLaunch
         FACTS_BASE_SHA_STATE_KEY: config.facts_base_sha,
         FACTS_BASE_BRANCH_STATE_KEY: config.facts_branch,
         FACTS_HEAD_BRANCH_STATE_KEY: facts_head_branch,
-        HEAD_BRANCH_STATE_KEY: docs_head_branch,
         BASE_SHA_STATE_KEY: config.docs_base_sha,
         PUBLISH_STAGE_STATE_KEY: "queued",
     }

@@ -3060,7 +3060,7 @@ class FeatureFlagSerializer(
                 deleted = validated_data.get("deleted")
                 # Deleting a flag that an experiment links renames its key, so a new flag can take the key.
                 # Experiments reference the flag by foreign key, so the rename keeps them linked.
-                if deleted is True and locked_instance.experiment_set.exists():
+                if deleted is True and not locked_instance.deleted and locked_instance.experiment_set.exists():
                     validated_data["key"] = locked_instance.tombstoned_key()
                 elif deleted is False and (restored_key := self._restored_key(locked_instance)) is not None:
                     validated_data["key"] = restored_key

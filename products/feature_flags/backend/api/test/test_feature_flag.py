@@ -2433,6 +2433,13 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
                 {"name": "original name", "active": False, "deleted": True},
                 "stale-whole-flag:deleted:{flag_id}",
             ),
+            (
+                "delete_then_delete",
+                {"deleted": True},
+                {"deleted": True},
+                {"name": "original name", "active": True, "deleted": True},
+                "stale-whole-flag:deleted:{flag_id}",
+            ),
         ]
     )
     @patch("products.feature_flags.backend.api.feature_flag.report_user_action")

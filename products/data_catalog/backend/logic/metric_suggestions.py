@@ -409,6 +409,13 @@ async def _suggest_metrics_for_team(
         return SuggestionRun(skipped=True)
     masker = LiteralMasker()
     candidates = await asyncio.to_thread(_masked_candidates, masker, listed)
+    # A draft stored by an earlier run can hold a value that this run knows as a secret, so its measure is drafted again.
+    stored = {
+        digest: draft
+        for digest, draft in stored.items()
+        if draft is None
+        or not any(masker.holds_known_secret(text) for text in (draft.name, draft.description, draft.definition))
+    }
     heartbeat()
 
     async def may_continue() -> bool:

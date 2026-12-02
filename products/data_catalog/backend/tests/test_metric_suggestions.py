@@ -56,6 +56,8 @@ CHECKOUT = (
     "AND properties.$ip = '192.0.2.1'"
 )
 WEBHOOK = "SELECT count() FROM events WHERE event = 'webhook_sent' AND properties.api_key = 'key-7f3e'"
+NOTE = "SELECT count() FROM events WHERE event = 'noted' AND properties.note = 'hunter22'"
+SIGN_IN = "SELECT count() FROM events WHERE event = 'signed_in' AND properties.password = 'hunter22'"
 REFUND = (
     "SELECT sum(properties.amount) FROM events WHERE event = 'refund' AND person.properties.email = 'ann@example.com'"
 )
@@ -82,6 +84,8 @@ _DRAFTS: dict[str, dict[str, Any]] = {
         "AND properties.api_key = '__masked_secret_1__'",
         "merge_key": "webhooks",
     },
+    "properties.note": {"keep": True, "name": "notesTaken", "definition": NOTE, "merge_key": "notes"},
+    "properties.password": {"keep": False},
     # The model makes up a placeholder that no prompt held.
     "refund": {
         "keep": True,
@@ -390,6 +394,14 @@ class TestSuggestMetricsForTeam(BaseTest):
         self._run(later, [self._shape(2, WEBHOOK)])
 
         assert len([prompt for prompt in later.prompts if "properties.api_key" in prompt]) == 1
+
+    def test_a_later_run_drafts_again_a_stored_draft_that_holds_a_secret_it_now_knows(self) -> None:
+        self._run(_Drafter(), [self._shape(4, NOTE)])
+        later = _Drafter()
+
+        self._run(later, [self._shape(4, NOTE), self._shape(5, SIGN_IN)])
+
+        assert len([prompt for prompt in later.prompts if "properties.note" in prompt]) == 1
 
     def test_a_query_whose_table_name_has_a_secret_shape_gets_no_draft(self) -> None:
         # The read checks the stored query's tables, so a masked table name would hide the table it reads.

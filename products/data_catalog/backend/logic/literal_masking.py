@@ -6,12 +6,14 @@ replaces each secret with a placeholder, so the prompts and the stored rows neve
 back.
 
 When a query names a field like a secret field anywhere, the masker masks every string literal and every number in
-that query, and drops its comments, because a secret can sit in a shape that no narrower rule finds. Each value that a
-rule masks is masked in every other query of the run too. Other values, such as email addresses, IP addresses and ids,
-go to the model and into the stored rows as they are.
+that query, and drops its comments, because a secret can sit in a shape that no narrower rule finds. A value that a
+secret rule finds, or that a query compares with a secret field, is masked in every other query of the run too. A value
+that the whole-query rule masks only because it sits in such a query stays visible in the other queries. Other values,
+such as email addresses, IP addresses and ids, go to the model and into the stored rows as they are.
 """
 
 import re
+import json
 from collections.abc import Iterable, Sequence
 from urllib.parse import unquote
 
@@ -39,7 +41,7 @@ your answer needs such a value, copy its placeholder exactly. Do not change a pl
 one."""
 
 # Raise this when the masker starts to mask more, so a run drafts again each measure that an older masker let through.
-MASKING_VERSION = 4
+MASKING_VERSION = 5
 
 # A name names a secret field when its last word, or its last words joined, is one of these. Words split at each
 # separator and where a capital follows a lowercase letter, so `api_key`, `apiKey`, `x-api-key` and `access_token`
@@ -252,6 +254,26 @@ def _pair_keys(texts: Iterable[str]) -> set[str]:
     return {unquote(key) for text in texts for key in _PAIR_KEY.findall(text)}
 
 
+def _json_keys(texts: Iterable[str]) -> set[str]:
+    """The object keys of each text that parses as a JSON object or array, at any depth."""
+    keys: set[str] = set()
+    for text in texts:
+        if not text.lstrip().startswith(("{", "[")):
+            continue
+        try:
+            pending = [json.loads(text)]
+        except ValueError:
+            continue
+        while pending:
+            item = pending.pop()
+            if isinstance(item, dict):
+                keys.update(str(key) for key in item)
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item)
+    return keys
+
+
 class _StringValues(TraversingVisitor):
     """The string constants of an expression that are values, outside any subquery. A property key is not a value."""
 
@@ -358,13 +380,15 @@ class LiteralMasker:
 
     def __init__(self) -> None:
         self._placeholders: dict[str, str] = {}
+        # The secrets that a secret rule found, which every query of the run masks. A value that the whole-query rule
+        # masks only because its query names a secret field is not one, so an event name stays visible elsewhere.
+        self._known: set[str] = set()
 
     def mask_queries(self, queries: Sequence[str]) -> list[str | None]:
         """Each query with its secrets masked, or None for a query that does not parse.
 
-        A secret that any rule finds in one query is masked in every query of the call, so the order of the queries
-        does not change which values stay visible. A common value, such as an event name, that a query with a secret
-        field holds is masked in the other queries too.
+        A secret that a secret rule finds in one query, or a value that a query compares with a secret field, is masked
+        in every query of the call, so the order of the queries does not change which values stay visible.
         """
         parsed: list[tuple[ast.SelectQuery | ast.SelectSetQuery, _AllFieldNames] | None] = []
         for sql in queries:
@@ -399,7 +423,10 @@ class LiteralMasker:
         # The text is not parsed, so each word outside the literals and each literal counts as a field name. That masks
         # more than the query rule, never less.
         every_literal = _names_a_secret(
-            _WORD.findall(outside) + [match.group(0)[1:-1] for match in literals] + list(_pair_keys([text]))
+            _WORD.findall(outside)
+            + [match.group(0)[1:-1] for match in literals]
+            + list(_pair_keys([text]))
+            + list(_json_keys(match.group(0)[1:-1] for match in literals))
         )
         pieces: list[str] = []
         cursor = 0
@@ -410,21 +437,28 @@ class LiteralMasker:
         pieces.append(self._mask_between(text[cursor:], every_literal))
         return self._mask_known("".join(pieces))
 
+    def holds_known_secret(self, text: str) -> bool:
+        """Whether ``text`` holds a secret that this run knows, such as a stored draft from an earlier run."""
+        known = self._known_secrets()
+        return any(secret == text for secret in self._known) or (known is not None and known.search(text) is not None)
+
     def unknown_placeholders(self, text: str) -> list[str]:
         """The placeholders in ``text`` that this run did not issue, such as one that a model made up."""
         issued = set(self._placeholders.values())
         return [match.group(0) for match in _PLACEHOLDER_VARIANT.finditer(text) if match.group(0) not in issued]
 
-    def _placeholder_for(self, secret: str) -> str:
+    def _placeholder_for(self, secret: str, *, known: bool = True) -> str:
         if secret not in self._placeholders:
             self._placeholders[secret] = f"__masked_secret_{len(self._placeholders) + 1}__"
+        if known:
+            self._known.add(secret)
         return self._placeholders[secret]
 
     def _mask_value(self, value: str, every_literal: bool = False) -> str:
         # An empty value or a bare wildcard holds no secret, and its placeholder would hide what the query tests.
         if every_literal and value.strip("% "):
-            return self._placeholder_for(value)
-        if value in self._placeholders:
+            return self._placeholder_for(value, known=False)
+        if value in self._known:
             return self._placeholders[value]
         core = value.strip("%")
         if _looks_random(core):
@@ -433,7 +467,7 @@ class LiteralMasker:
 
     def _known_secrets(self) -> re.Pattern[str] | None:
         secrets = sorted(
-            (secret for secret in self._placeholders if len(secret) >= _KNOWN_SECRET_MIN_CHARS), key=len, reverse=True
+            (secret for secret in self._known if len(secret) >= _KNOWN_SECRET_MIN_CHARS), key=len, reverse=True
         )
         if not secrets:
             return None
@@ -463,7 +497,7 @@ class LiteralMasker:
             return self._mask_spans(text)
         text = self._mask_spans(_COMMENT.sub("", text))
         # A bare placeholder parses wherever a number does, such as after LIMIT or INTERVAL, and a quoted one does not.
-        return _NUMBER.sub(lambda match: self._placeholder_for(match.group(0)), text)
+        return _NUMBER.sub(lambda match: self._placeholder_for(match.group(0), known=False), text)
 
     def _mask_literal(self, literal: str, every_literal: bool = False) -> str:
         try:
@@ -472,23 +506,24 @@ class LiteralMasker:
             constant = None
         if not isinstance(constant, ast.Constant) or not isinstance(constant.value, str):
             if every_literal:
-                return escape_hogql_string(self._placeholder_for(literal))
+                return escape_hogql_string(self._placeholder_for(literal, known=False))
             return self._mask_spans(literal)
         masked = self._mask_value(constant.value, every_literal)
         return literal if masked == constant.value else escape_hogql_string(masked)
 
     def _mask_template_text(self, value: str, text: str, mask_all: bool) -> str:
         """The text of a template string with its secrets masked. A placeholder needs no escape inside the quotes."""
-        if (mask_all and value.strip("% ")) or value in self._placeholders:
-            return self._placeholder_for(value)
+        if value in self._known:
+            return self._placeholders[value]
+        if mask_all and value.strip("% "):
+            return self._placeholder_for(value, known=False)
         return self._mask_spans(text)
 
     def _mask_query(self, sql: str, node: ast.SelectQuery | ast.SelectSetQuery, fields: _AllFieldNames) -> str:
         constants = _StringConstants(sql)
         constants.visit(node)
-        every_literal = _names_a_secret(
-            fields.names | _pair_keys([sql, *(constant.value for constant in constants.constants)])
-        )
+        values = [constant.value for constant in constants.constants]
+        every_literal = _names_a_secret(fields.names | _pair_keys([sql, *values]) | _json_keys(values))
         pieces: list[str] = []
         cursor = 0
         for constant in sorted(constants.constants, key=lambda constant: constant.start or 0):

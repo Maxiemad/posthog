@@ -195,6 +195,11 @@ class TestLiteralMasking(SimpleTestCase):
                 "properties.url = 'https://example.com/r?q=__masked_secret_1__'",
             ),
             (
+                "a_secret_key_inside_a_json_literal",
+                "event = 'login' AND properties.payload = '{\"password\":\"hunter22\"}'",
+                "event = '__masked_secret_1__' AND properties.payload = '__masked_secret_2__'",
+            ),
+            (
                 "other_values_and_numbers_stay",
                 "event = 'checkout_v2_step3_completed_for_web' AND properties.project = 'phc_FakePublicToken0123456789' "
                 "AND timestamp > '2026-01-01T00:00:00.000Z' AND properties.amount > 100",
@@ -231,22 +236,18 @@ class TestLiteralMasking(SimpleTestCase):
         assert measure == "count() on events where properties.api_key = '__masked_secret_1__'"
         assert numeric_measure == "count() on events where properties.token = __masked_secret_4__"
 
-    def test_a_value_that_the_whole_query_rule_masks_is_masked_in_every_query_of_the_run(self) -> None:
+    def test_a_secret_crosses_queries_and_a_value_masked_only_by_the_whole_query_rule_does_not(self) -> None:
         masker = LiteralMasker()
 
         neutral, secret = masker.mask_queries(
             [
-                EVENTS + "properties.query LIKE '%hunter22%' AND properties.tries > 9876",
-                EVENTS + "properties.pwd != '' AND properties.query LIKE '%hunter22%' AND properties.tries > 9876",
+                EVENTS + "event = 'signed_in' AND properties.note = 'hunter22'",
+                EVENTS + "event = 'signed_in' AND properties.password = 'hunter22'",
             ]
         )
 
-        assert (
-            neutral == EVENTS + "properties.query LIKE '__masked_secret_1__' AND properties.tries > __masked_secret_2__"
-        )
-        assert secret == EVENTS + (
-            "properties.pwd != '' AND properties.query LIKE '__masked_secret_1__' AND properties.tries > __masked_secret_2__"
-        )
+        assert neutral == EVENTS + "event = 'signed_in' AND properties.note = '__masked_secret_1__'"
+        assert secret == EVENTS + "event = '__masked_secret_2__' AND properties.password = '__masked_secret_1__'"
 
     @parameterized.expand(
         [

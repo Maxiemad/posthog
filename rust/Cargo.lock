@@ -9229,7 +9229,6 @@ dependencies = [
  "personhog-proto",
  "pin-project",
  "rstest",
- "serde",
  "serde_json",
  "sqlx",
  "thiserror 2.0.21",
@@ -9346,26 +9345,6 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "zstd 0.13.4",
-]
-
-[[package]]
-name = "personhog-parity-monitor"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum 0.7.9",
- "common-alloc",
- "common-metrics",
- "envconfig",
- "health",
- "metrics",
- "personhog-common",
- "rdkafka",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
 ]
 
 [[package]]

@@ -125,6 +125,9 @@ export interface stepWaitUntilTimeWindowLogicActions {
                   }[]
               }
             | {
+                  experiment_id: number
+              }
+            | {
                   reason?: string | undefined
               }
             | {
@@ -491,6 +494,9 @@ export interface stepWaitUntilTimeWindowLogicActions {
                       }
                       name?: string | undefined
                   }[]
+              }
+            | {
+                  experiment_id: number
               }
             | {
                   reason?: string | undefined

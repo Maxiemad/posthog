@@ -199,6 +199,9 @@ export interface stepDelayLogicActions {
                   }[]
               }
             | {
+                  experiment_id: number
+              }
+            | {
                   reason?: string | undefined
               }
             | {
@@ -564,6 +567,9 @@ export interface stepDelayLogicActions {
                       }
                       name?: string | undefined
                   }[]
+              }
+            | {
+                  experiment_id: number
               }
             | {
                   reason?: string | undefined

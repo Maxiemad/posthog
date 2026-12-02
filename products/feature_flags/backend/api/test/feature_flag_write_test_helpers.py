@@ -37,6 +37,7 @@ def restrict_properties(
     restrictions: list[tuple[str, int, int | None]],
     *,
     member: PropertyAccessLevel | None = None,
+    default: PropertyAccessLevel | None = PropertyAccessLevel.NONE,
     team: "Team | None" = None,
 ) -> None:
     team = team or test.team
@@ -48,9 +49,10 @@ def restrict_properties(
         definition = PropertyDefinition.objects.create(
             team=team, name=name, property_type="String", type=property_type, group_type_index=group_type_index
         )
-        create_property_access_control(
-            team_id=team.pk, property_definition_id=definition.id, access_level=PropertyAccessLevel.NONE.value
-        )
+        if default is not None:
+            create_property_access_control(
+                team_id=team.pk, property_definition_id=definition.id, access_level=default.value
+            )
         if member is not None:
             create_property_access_control(
                 team_id=team.pk,

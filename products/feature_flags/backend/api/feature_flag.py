@@ -2891,23 +2891,16 @@ class FeatureFlagSerializer(
         """Refuse targeting that uses a person or group property the requesting member cannot read.
 
         A member who can't read a property could otherwise learn its values from whether the flag
-        matches a person. A flag that already targets such a property can still be saved by that
-        member when its targeting is unchanged, so edits to its name or payloads keep working, or
-        when the change removes every such property. Any other targeting change is refused,
-        because changing the conditions around a stored restricted condition can make the flag's
-        answer for one person depend on that property alone. Pass ``allow_unchanged=False`` for a
+        matches a person. That member can still save a flag that already targets such a property
+        when its targeting is unchanged, so edits to its name or payloads keep working. The member
+        can also save a change that removes every such property. Any other targeting change fails,
+        because new conditions around a stored restricted condition can make the flag's answer for
+        one person depend on that property alone. Pass ``allow_unchanged=False`` for a
         write that lands later, because the flag's targeting can change before it does.
         """
         if not self._property_restrictions_apply():
             return
-        if detect_config_format(filters).kind == "v2" or detect_config_format(stored).kind == "v2":
-            candidate = filters or stored
-            try:
-                candidate = config_writes.resolve_identity(candidate, stored=stored)
-            except ConfigValidationError:
-                pass
-        else:
-            candidate = {**stored, **filters}
+        candidate = _filters_after_write(filters, stored)
         if not any(_targeting_property_filters(candidate, candidate_key)) or (
             allow_unchanged and _same_targeting(candidate, stored)
         ):
@@ -3086,10 +3079,10 @@ class FeatureFlagSerializer(
             restrictions = get_restricted_properties_with_group_type_index_for_team(user=user, team_id=team_id)
         except UserNotOrganizationMemberError:
             # A write on behalf of someone who left the organization has no rules of their own to check.
-            # Nobody else's rules stand in for them.
+            # The default rules alone would grant more than they had.
             raise serializers.ValidationError(
-                "The person who made this change is no longer a member of this organization, "
-                "so the properties its release conditions use can't be checked.",
+                "The member who made this change is no longer in the organization, so it can't change targeting "
+                "that uses person or group properties.",
                 code="restricted_property",
             )
         return split_restricted_property_names(restrictions)

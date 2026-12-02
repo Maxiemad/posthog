@@ -11,6 +11,8 @@ from uuid import UUID
 import pytest
 from unittest.mock import patch
 
+import yaml
+
 from posthog.models.integration import GitHubIntegration
 from posthog.models.team import Team
 
@@ -19,9 +21,11 @@ from products.knowledge_writer.backend.logic.facts_store import (
     FactsPushRefused,
     available_facts,
     push_staged_change,
+    register_checkout,
 )
 from products.knowledge_writer.backend.logic.pull_requests import settle_staged_facts_change
 from products.knowledge_writer.backend.logic.records import (
+    FACTS_BASE_BRANCH_STATE_KEY,
     PRODUCT_SLUG_STATE_KEY,
     SOURCE_CHANGE_STATE_KEY,
     STAGED_FACTS_CHANGE_STATE_KEY,
@@ -29,17 +33,25 @@ from products.knowledge_writer.backend.logic.records import (
     source_change_json,
 )
 from products.knowledge_writer.backend.logic.server_commit import DocsCommitFailed
-from products.knowledge_writer.backend.settings import WriterSettings
-from products.knowledge_writer.facts_cli.tests.conftest import write_sample_aio_workspace
+from products.knowledge_writer.backend.settings import DEFAULT_FACTS_BRANCH, WriterSettings
+from products.knowledge_writer.facts_cli.models import FactsRegister, load_register, pin_to_dict
+from products.knowledge_writer.facts_cli.tests.conftest import given_workspace
 
-FACTS_REPOSITORY = "PostHog/context-mill"
+FACTS_REPOSITORY = "acme/register"
 FACTS_BRANCH = "feat/facts"
+PRODUCT = "sample-product"
+CODES_FILE = "facts/data/sample-product.codes.yml"
+DOCSMAP_FILE = "facts/data/sample-product.docsmap.json"
+REACH_FILE = "facts/data/sample-product.reach.json"
+TOOL_FILE = "facts/outline/sample-product/tool.yml"
+OVERVIEW_PAGE = "contents/docs/sample-product/overview.mdx"
+LIMITS_FILE = "src/ingest/limits.rs"
 SOURCE_REPOSITORY = "PostHog/posthog"
 MERGED_SHA = "a" * 40
 WRITER = WriterSettings(
     team_id=2,
     user_id=1,
-    docs_repository="PostHog/posthog.com",
+    docs_repository="acme/docs",
     source_repositories=(SOURCE_REPOSITORY,),
     docs_paths=("contents/docs",),
     facts_repository=FACTS_REPOSITORY,
@@ -68,7 +80,7 @@ class FakeGitHub:
         self.files_by_commit: dict[str, dict[str, str]] = {"c0" * 20: files}
         self.head = "c0" * 20
         self.source_files: dict[str, str] = {}
-        self.changed_paths: list[str] = ["products/ai_observability/backend/taggers.py"]
+        self.changed_paths: list[str] = ["src/ingest/validator.rs"]
         self.trees: dict[str, dict[str, str]] = {}
         self.parents: dict[str, str] = {}
         self.branch_moves_during_push = False
@@ -77,7 +89,7 @@ class FakeGitHub:
     def get_branch_info(self, repository: str, branch_name: str) -> dict[str, Any]:
         if self.branch_reads_fail:
             raise RuntimeError("GitHub is down")
-        assert (repository, branch_name) == ("context-mill", FACTS_BRANCH)
+        assert (repository, branch_name) == ("register", FACTS_BRANCH)
         return {"success": True, "exists": True, "commit_sha": self.head}
 
     def api_request(self, method: str, path: str, **kwargs: Any) -> FakeResponse:
@@ -139,9 +151,12 @@ class FakeGitHub:
 
 
 def sample_register_files(tmp_path: Path) -> dict[str, str]:
-    facts_dir = write_sample_aio_workspace(tmp_path).facts_dir
+    facts_dir = given_workspace(tmp_path).facts_dir
     return {
         path.relative_to(facts_dir.parent).as_posix(): path.read_text(encoding="utf-8")
+        .replace("acme/app", SOURCE_REPOSITORY)
+        .replace('"app"', '"posthog"')
+        .replace("app:", "posthog:")
         for path in facts_dir.rglob("*")
         if path.is_file()
     }
@@ -157,45 +172,52 @@ def find_facts(
         )
 
 
-def test_a_merge_in_a_registered_product_launches_on_the_facts_branch_head(tmp_path: Path) -> None:
-    github = FakeGitHub(sample_register_files(tmp_path))
+def test_a_merge_launches_on_the_product_that_covers_most_of_its_paths(tmp_path: Path) -> None:
+    files = sample_register_files(tmp_path)
+    tool = yaml.safe_load(files[TOOL_FILE])
+    del tool["repo_prefixes"]
+    files[TOOL_FILE] = yaml.safe_dump(tool)
+    files["facts/outline/surveys/tool.yml"] = files[TOOL_FILE]
+    product_paths = ["src/ingest/validator.rs", "services/mcp/tools.ts"]
+    files[REACH_FILE] = json.dumps({"files": [{"repo": "posthog", "path": path} for path in product_paths]})
+    files["facts/data/surveys.reach.json"] = json.dumps({"files": [{"repo": "posthog", "path": product_paths[1]}]})
+    github = FakeGitHub(files)
+    github.changed_paths = product_paths
 
-    assert find_facts(github) == AvailableFacts(product_slug="ai-observability", base_sha=github.head)
+    assert find_facts(github) == AvailableFacts(product_slug=PRODUCT, base_sha=github.head)
 
 
 def test_an_unreadable_product_file_does_not_hide_another_products_facts(tmp_path: Path) -> None:
-    github = FakeGitHub(sample_register_files(tmp_path) | {"facts/products/surveys.yml": "- not a mapping"})
+    github = FakeGitHub(sample_register_files(tmp_path) | {"facts/outline/surveys/tool.yml": "- not a mapping"})
 
     assert find_facts(github) is not None
 
 
-@pytest.mark.parametrize("unavailable", ["flag", "branch", "product", "register", "github", "prefix", "overlap"])
+@pytest.mark.parametrize(
+    "unavailable", ["flag", "branch", "product", "register", "github", "prefix", "overlap", "renamed", "minority"]
+)
 def test_a_run_without_available_facts_is_a_plain_run(tmp_path: Path, unavailable: str) -> None:
     files = sample_register_files(tmp_path)
     if unavailable == "register":
-        files["facts/ai-observability/docsmap.json"] = json.dumps({"pages": [{"path": "observability.mdx"}]})
+        files[DOCSMAP_FILE] = json.dumps({"pages": []})
     if unavailable == "prefix":
-        files["facts/ai-observability/codes.yml"] = json.dumps({"tool": "AIO"})
-        files["facts/products/ai-observability.yml"] = files["facts/products/ai-observability.yml"].replace(
-            "prefix: AIO", "code: AIO", 1
-        )
+        files[CODES_FILE] = files[CODES_FILE].replace("tool: PROD", "tool: OTHER", 1)
     if unavailable == "overlap":
-        files["facts/products/surveys.yml"] = files["facts/products/ai-observability.yml"].replace(
-            "product: ai-observability", "product: surveys"
-        )
+        files["facts/outline/surveys/tool.yml"] = files[TOOL_FILE]
+    if unavailable == "renamed":
+        files = {path.replace(PRODUCT, "renamed-product"): text for path, text in files.items()}
     github = FakeGitHub(files)
+    if unavailable == "minority":
+        github.changed_paths = ["src/ingest/validator.rs", "products/surveys/backend/api.py"]
     if unavailable == "product":
         github.changed_paths = ["products/surveys/backend/api.py"]
     github.branch_reads_fail = unavailable == "github"
-    writer = replace(WRITER, facts_branch=None) if unavailable == "branch" else WRITER
+    writer = replace(WRITER, facts_branch=DEFAULT_FACTS_BRANCH) if unavailable == "branch" else WRITER
 
     assert find_facts(github, is_flag_on=unavailable != "flag", writer=writer) is None
 
 
-CODES_FILE = "facts/ai-observability/codes.yml"
-OBSERVABILITY_PAGE = "contents/docs/ai-engineering/observability.mdx"
-LIMITS_FILE = "rust/capture/src/ai_limits.rs"
-NEW_QUOTE = "pub const AI_MAX_BYTES: usize = 12_000_000;"
+NEW_QUOTE = "pub const MAX_BATCH_BYTES: usize = 12_000_000;"
 TASK_ID = UUID("019384a0-0000-7000-8000-000000000010")
 
 
@@ -203,7 +225,7 @@ def staged_pin(quote: str = NEW_QUOTE) -> dict[str, object]:
     return {
         "repo": "posthog",
         "path": LIMITS_FILE,
-        "symbol": "AI_MAX_BYTES",
+        "symbol": "MAX_BATCH_BYTES",
         "commit": "HEAD",
         "md5": "12345678",
         "quote": quote,
@@ -211,20 +233,20 @@ def staged_pin(quote: str = NEW_QUOTE) -> dict[str, object]:
 
 
 def staged_change(github: FakeGitHub, **staged: Any) -> bytes:
-    facts = register_rows(github)
+    limit_fact = loaded_register(github).facts["PROD-API-F-0002"]
     updating = {
-        "code": "AIO-API-F-0042",
+        "code": limit_fact.code,
         "prevState": "fresh",
-        "prevSummary": facts["AIO-API-F-0042"]["summary"],
-        "prevPins": facts["AIO-API-F-0042"]["pins"],
-        "summary": "Caps AI events at 12 MB.",
+        "prevSummary": limit_fact.summary,
+        "prevPins": [pin_to_dict(pin) for pin in limit_fact.pins],
+        "summary": "Caps batch payload size at 12 MB.",
         "pins": [staged_pin()],
-        "affectedClaims": ["CLM-ai-obs-003"],
+        "affectedClaims": ["CLM-002"],
     }
     return json.dumps(
         {
             "version": 1,
-            "product": "ai-observability",
+            "product": PRODUCT,
             "run_id": "run-1",
             "base_sha": github.head,
             "branch_outcome": "facts_and_docs",
@@ -238,28 +260,28 @@ def proposal(code: str) -> dict[str, object]:
     return {"code": code, "surface": "api", "summary": "Rejects larger events.", "flag": None, "pins": [staged_pin()]}
 
 
-def register_rows(github: FakeGitHub) -> dict[str, dict[str, Any]]:
-    files = github.files_by_commit[github.head]
-    rows = [json.loads(line) for path, text in files.items() if path.endswith(".jsonl") for line in text.splitlines()]
-    return {row["code"]: row for row in rows}
+def loaded_register(github: FakeGitHub) -> FactsRegister:
+    with register_checkout(github.files_by_commit[github.head]) as facts_dir:
+        return load_register(facts_dir, PRODUCT)
 
 
 def claim_state(github: FakeGitHub, claim_id: str) -> str:
-    docsmap = json.loads(github.files_by_commit[github.head]["facts/ai-observability/docsmap.json"])
-    return next(
-        piece["state"] for page in docsmap["pages"].values() for piece in page["pieces"] if piece["claimId"] == claim_id
-    )
+    return loaded_register(github).claims[claim_id].state.value
 
 
 def push(
-    github: FakeGitHub, raw_staged: bytes, changed_pages: frozenset[str] = frozenset({OBSERVABILITY_PAGE})
+    github: FakeGitHub,
+    raw_staged: bytes,
+    changed_pages: frozenset[str] = frozenset({OVERVIEW_PAGE}),
+    task_run_id: str = "task-run-1",
 ) -> None:
     push_staged_change(
         cast(GitHubIntegration, github),
         WRITER,
-        "ai-observability",
+        PRODUCT,
         raw_staged,
         MERGED_CHANGE,
+        task_run_id=task_run_id,
         pull_request_number=202,
         changed_pages=changed_pages,
     )
@@ -274,34 +296,50 @@ def pushable_github(tmp_path: Path) -> FakeGitHub:
 def test_a_fact_change_is_committed_on_the_facts_branch_head_with_pins_at_the_source_commit(tmp_path: Path) -> None:
     github = pushable_github(tmp_path)
     first_head = github.head
+    files = github.files_by_commit[first_head]
+    docsmap = json.loads(files[DOCSMAP_FILE])
+    docsmap["pins"]["posthog"] = "base0000"
+    files[DOCSMAP_FILE] = json.dumps(docsmap)
+    raw_staged = staged_change(github, proposed=[proposal("PROD-API-F-0500")])
 
-    push(github, staged_change(github, proposed=[proposal("AIO-API-F-0500")]))
+    push(github, raw_staged)
 
-    rows = register_rows(github)
+    facts = loaded_register(github).facts
     assert github.parents[github.head] == first_head
-    assert rows["AIO-API-F-0042"]["summary"] == "Caps AI events at 12 MB."
-    assert {rows[code]["pins"][0]["commit"] for code in ("AIO-API-F-0042", "AIO-API-F-0109")} == {MERGED_SHA}
+    assert facts["PROD-API-F-0002"].summary == "Caps batch payload size at 12 MB."
+    assert {facts[code].pins[0].commit for code in ("PROD-API-F-0002", "PROD-API-F-0011")} == {MERGED_SHA}
+    assert json.loads(github.files_by_commit[github.head][DOCSMAP_FILE])["pins"]["posthog"] == "base0000"
     assert not [path for path in github.files_by_commit[github.head] if "facts-runs" in path or "change" in path]
 
     pushed_head = github.head
-    push(github, staged_change(github, proposed=[proposal("AIO-API-F-0500")]))
+    push(github, raw_staged)
     assert github.head == pushed_head
 
 
 def test_a_retired_fact_leaves_no_claim_bound_to_it(tmp_path: Path) -> None:
     github = pushable_github(tmp_path)
+    binding = {
+        "claimId": "CLM-002",
+        "page": OVERVIEW_PAGE,
+        "line": 9,
+        "prevCodes": ["PROD-API-F-0002"],
+        "codes": ["PROD-API-F-0002", "PROD-PY-F-0001"],
+        "existedBeforeRun": True,
+    }
 
     push(
         github,
         staged_change(
             github,
             updating=[],
-            retired=[{"code": "AIO-PY-F-0009", "prevState": "gone", "reason": "code deleted"}],
+            retired=[{"code": "PROD-PY-F-0001", "prevState": "gone", "reason": "code deleted"}],
+            bindings=[binding],
         ),
     )
 
-    assert "AIO-PY-F-0009" not in register_rows(github)
-    assert claim_state(github, "CLM-ai-obs-022") == "unbound"
+    assert "PROD-PY-F-0001" not in loaded_register(github).facts
+    assert claim_state(github, "CLM-003") == "unbound"
+    assert loaded_register(github).claims["CLM-002"].codes == ("PROD-API-F-0002",)
 
 
 @pytest.mark.parametrize(
@@ -319,47 +357,52 @@ def test_a_retired_fact_leaves_no_claim_bound_to_it(tmp_path: Path) -> None:
         ("duplicate key", "invalid_facts_schema"),
         ("unknown binding", "dangling_fact_reference"),
         ("lossy register", "register_not_lossless"),
+        ("lossy change", "register_not_lossless"),
     ],
 )
 def test_a_fact_change_that_fails_a_check_is_never_pushed(tmp_path: Path, refused: str, reason: str) -> None:
     github = pushable_github(tmp_path)
     raw_staged = staged_change(github)
     binding = {
-        "claimId": "CLM-ai-obs-003",
-        "page": OBSERVABILITY_PAGE,
+        "claimId": "CLM-002",
+        "page": OVERVIEW_PAGE,
         "line": 9,
-        "prevCodes": ["AIO-API-F-0042"],
-        "codes": ["AIO-API-F-0042"],
+        "prevCodes": ["PROD-API-F-0002"],
+        "codes": ["PROD-API-F-0002"],
         "existedBeforeRun": True,
     }
     if refused == "quote":
         github.source_files = {LIMITS_FILE: "pub const AI_MAX_BYTES: usize = 5_000_000;"}
     if refused == "other repository":
-        private_fact = {**proposal("AIO-API-F-0500"), "pins": [{**staged_pin(), "repo": "PostHog/private"}]}
+        private_fact = {**proposal("PROD-API-F-0500"), "pins": [{**staged_pin(), "repo": "PostHog/private"}]}
         raw_staged = staged_change(github, proposed=[private_fact])
     if refused == "surface path":
         outside = str(tmp_path / "outside")
-        raw_staged = staged_change(github, proposed=[{**proposal("AIO-API-F-0500"), "surface": outside}])
+        raw_staged = staged_change(github, proposed=[{**proposal("PROD-API-F-0500"), "surface": outside}])
     if refused == "moved pin":
         raw_staged = raw_staged.replace(b'"commit": "base0001"', b'"commit": "base0000"')
     if refused == "moved claim":
-        raw_staged = staged_change(github, bindings=[{**binding, "prevCodes": ["AIO-API-F-0018"], "codes": []}])
+        raw_staged = staged_change(github, bindings=[{**binding, "prevCodes": ["PROD-API-F-0001"], "codes": []}])
     if refused == "unknown version":
         raw_staged = raw_staged.replace(b'"version": 1', b'"version": 2')
     if refused == "unreadable version":
         raw_staged = raw_staged.replace(b'"version": 1', b'"version": "x"')
     if refused == "renamed product":
         files = github.files_by_commit[github.head]
-        for path in [path for path in files if path.startswith("facts/ai-observability/")]:
-            files[path.replace("ai-observability", "llm-observability")] = files.pop(path)
+        for path in [path for path in files if "sample-product" in path]:
+            files[path.replace("sample-product", "other-product")] = files.pop(path)
     if refused == "duplicate key":
         github.files_by_commit[github.head][CODES_FILE] += "retiredLeaves: {}\n"
     if refused == "moved fact":
         raw_staged = raw_staged.replace(b'"prevSummary": "', b'"prevSummary": "Older: ')
     if refused == "unknown binding":
-        raw_staged = staged_change(github, bindings=[{**binding, "codes": ["AIO-API-F-9999"]}])
+        raw_staged = staged_change(github, bindings=[{**binding, "codes": ["PROD-API-F-9999"]}])
     if refused == "lossy register":
         github.files_by_commit[github.head]["facts/repos.yml"] += "owners:\n  - docs\n"
+    if refused == "lossy change":
+        pins = [{**staged_pin(), "path": f"products/x/temporal/{name}.py"} for name in ("a", "b")]
+        github.source_files = {LIMITS_FILE: NEW_QUOTE, **{str(pin["path"]): NEW_QUOTE for pin in pins}}
+        raw_staged = staged_change(github, proposed=[{**proposal("PROD-API-F-0500"), "pins": pins}])
     head = github.head
 
     with pytest.raises(FactsPushRefused) as refusal:
@@ -373,37 +416,36 @@ def test_two_runs_that_minted_the_same_code_and_claim_id_both_keep_their_changes
     github = pushable_github(tmp_path)
 
     def run_change(line: int) -> bytes:
-        fact = {**proposal("AIO-API-F-0109"), "summary": f"Rejects events, rule {line}."}
-        binding = {"claimId": "CLM-ai-obs-032", "page": OBSERVABILITY_PAGE, "line": line, "codes": ["AIO-API-F-0109"]}
+        fact = {**proposal("PROD-API-F-0011"), "summary": f"Rejects events, rule {line}."}
+        binding = {"claimId": "CLM-005", "page": OVERVIEW_PAGE, "line": line, "codes": ["PROD-API-F-0011"]}
         return staged_change(github, updating=[], proposed=[fact], bindings=[{**binding, "text": f"Rule {line}."}])
 
     for line in (20, 21):
-        push(github, run_change(line))
+        push(github, run_change(line), task_run_id=f"task-run-{line}")
 
-    docsmap = json.loads(github.files_by_commit[github.head]["facts/ai-observability/docsmap.json"])
-    bound = {piece["line"]: piece["facts"] for piece in docsmap["pages"][OBSERVABILITY_PAGE]["pieces"]}
-    assert (bound[20], bound[21]) == (["AIO-API-F-0109"], ["AIO-API-F-0110"])
+    bound = {claim.line: claim.codes for claim in loaded_register(github).claims.values()}
+    assert (bound[20], bound[21]) == (("PROD-API-F-0011",), ("PROD-API-F-0012",))
 
 
 def test_a_binding_does_not_refresh_a_contradicted_claim_on_an_unchanged_page(tmp_path: Path) -> None:
     github = pushable_github(tmp_path)
     files = github.files_by_commit[github.head]
-    docsmap = json.loads(files["facts/ai-observability/docsmap.json"])
-    piece = next(piece for piece in docsmap["pages"][OBSERVABILITY_PAGE]["pieces"] if piece["line"] == 9)
+    docsmap = json.loads(files[DOCSMAP_FILE])
+    piece = next(piece for piece in docsmap["pages"][0]["pieces"] if piece["claimCodes"] == ["CLM-002"])
     piece["state"] = "contradicted"
-    files["facts/ai-observability/docsmap.json"] = json.dumps(docsmap)
+    files[DOCSMAP_FILE] = json.dumps(docsmap)
     binding = {
-        "claimId": piece["claimId"],
-        "page": OBSERVABILITY_PAGE,
+        "claimId": "CLM-002",
+        "page": OVERVIEW_PAGE,
         "line": 9,
         "prevCodes": piece["facts"],
-        "codes": [*piece["facts"], "AIO-API-F-0018"],
+        "codes": [*piece["facts"], "PROD-API-F-0001"],
         "existedBeforeRun": True,
     }
 
     push(github, staged_change(github, bindings=[binding]), changed_pages=frozenset())
 
-    assert claim_state(github, piece["claimId"]) == "contradicted"
+    assert claim_state(github, "CLM-002") == "contradicted"
 
 
 def test_a_branch_that_moves_during_the_push_is_retried(tmp_path: Path) -> None:
@@ -420,13 +462,14 @@ def test_only_a_merged_docs_pull_request_applies_its_fact_change(tmp_path: Path,
     first_head = github.head
     raw_staged = staged_change(github)
     state: dict[str, Any] = {
-        PRODUCT_SLUG_STATE_KEY: "ai-observability",
+        PRODUCT_SLUG_STATE_KEY: PRODUCT,
+        FACTS_BASE_BRANCH_STATE_KEY: FACTS_BRANCH,
         SOURCE_CHANGE_STATE_KEY: source_change_json.dump_python(MERGED_CHANGE, mode="json"),
         STAGED_FACTS_CHANGE_STATE_KEY: {
             "task_run_id": "run-1",
             "storage_path": "s3://facts-change",
             "pull_request_number": 202,
-            "changed_pages": [OBSERVABILITY_PAGE],
+            "changed_pages": [OVERVIEW_PAGE],
         },
     }
 
@@ -435,7 +478,10 @@ def test_only_a_merged_docs_pull_request_applies_its_fact_change(tmp_path: Path,
 
     facade = "products.tasks.backend.facade.api"
     with (
-        patch("products.knowledge_writer.backend.settings.configured_writer", return_value=WRITER),
+        patch(
+            "products.knowledge_writer.backend.settings.configured_writer",
+            return_value=replace(WRITER, facts_branch="other"),
+        ),
         patch("products.knowledge_writer.backend.logic.pull_requests.docs_github", return_value=github),
         patch(
             f"{facade}.owner_origin_task_ids_with_state_entry",

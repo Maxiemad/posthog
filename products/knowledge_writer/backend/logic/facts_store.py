@@ -7,8 +7,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -18,6 +17,7 @@ from posthog.dataclasses import frozen
 from posthog.models.integration import GitHubIntegration
 from posthog.models.team import Team
 
+from ...facts_cli import models as register_models
 from ...facts_cli.models import (
     FactsRegister,
     dump_staged_change,
@@ -25,7 +25,7 @@ from ...facts_cli.models import (
     load_staged_change,
     mint_claim_id,
     mint_fact_code,
-    retire_fact_code,
+    normalize_repo_key,
     save_register,
 )
 from ...facts_cli.types import (
@@ -43,7 +43,7 @@ from ...facts_cli.types import (
     StagedFactsChange,
 )
 from ...merge_check.sources import GitHubReader, LandedChange, read_diff_by_path, read_github
-from ..settings import WriterSettings
+from ..settings import DEFAULT_FACTS_BRANCH, WriterSettings
 from .facts_guard import (
     FACTS_CHANGE_ARTIFACT_NAME,
     FactsChangeRefused,
@@ -55,7 +55,8 @@ from .facts_runner import settle_derived_pull_request_in_python
 from .product_scope import (
     RegisteredProduct,
     is_derived_knowledge_enabled,
-    match_registered_product,
+    is_path_in_product_scope,
+    load_registered_products,
     parse_registered_product,
 )
 from .records import SourceChange
@@ -65,9 +66,10 @@ from .writer_change import WriterChange
 logger = structlog.get_logger(__name__)
 
 FACTS_ROOT = "facts"
-PRODUCT_FILE_PATTERN = re.compile(r"^facts/products/([^/]+)\.yml$")
+PRODUCT_FILE_PATTERN = re.compile(r"^facts/outline/([^/]+)/tool\.yml$")
 UNREAD_PULL_REQUEST_NUMBER = 0
 STAGED_CHANGE_VERSION = 1
+DERIVED_FIELDS = frozenset({"totals"})
 SHARD_SURFACE_PATTERN = re.compile(r"[a-z0-9]+")
 UNSETTLED_CLAIM_STATES = frozenset({ClaimState.CONTRADICTED, ClaimState.STALE})
 UNPARSEABLE = (FactsError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
@@ -103,7 +105,7 @@ def available_facts(
     facts_github: Callable[[], GitHubIntegration | None],
     source_github: GitHubReader | None,
 ) -> AvailableFacts | None:
-    if source_github is None or not writer.facts_repository or not writer.facts_branch:
+    if source_github is None:
         return None
     if not is_derived_knowledge_enabled(team, facts_repository=writer.facts_repository):
         return None
@@ -129,19 +131,15 @@ def read_available_facts(
     base_sha = facts_branch_head(facts_github, location.repository, location.branch)
     tree_paths = facts_tree_paths(facts_github, location.repository, base_sha)
     products = registered_products(facts_github, location.repository, base_sha, tree_paths)
-    matches = [product for product in products if product.slug == source.product]
+    product = next((product for product in products if product.slug == source.product), None)
     if source.product is None:
-        changed_paths = changed_source_paths(source_github, source.repository, source.commit_sha)
-        matches = [
-            product
-            for product in products
-            if match_registered_product(source.repository, changed_paths, [product]) is not None
-        ]
-    if not matches:
+        product = covering_product(
+            scoped_products(facts_github, location.repository, base_sha, tree_paths, products),
+            source.repository,
+            changed_source_paths(source_github, source.repository, source.commit_sha),
+        )
+    if product is None:
         return None
-    if len(matches) > 1:
-        raise FactsUnavailable(f"more than one product covers the change: {[match.slug for match in matches]}")
-    product = matches[0]
     read_register(facts_github, location.repository, base_sha, tree_paths, product)
     return AvailableFacts(product_slug=product.slug, base_sha=base_sha)
 
@@ -166,11 +164,16 @@ def read_register(
     with register_checkout(texts) as facts_dir:
         register = load_register(facts_dir, product.slug)
     require_readable(register, product)
+    try:
+        guarded_texts = product_texts(texts, product.slug)
+        guard_register_texts(product.slug, register.prefix, base_texts=guarded_texts, head_texts=guarded_texts)
+    except FactsChangeRefused as refused:
+        raise FactsUnavailable(f"a fact change to the register would be refused: {refused.reason}") from refused
     return register
 
 
 def facts_location(writer: WriterSettings) -> FactsLocation:
-    if not writer.facts_repository or not writer.facts_branch:
+    if not writer.facts_repository or writer.facts_branch == DEFAULT_FACTS_BRANCH:
         raise FactsUnavailable("no facts branch is configured")
     return FactsLocation(repository=writer.facts_repository, branch=writer.facts_branch)
 
@@ -221,6 +224,42 @@ def parsed_product_file(file_slug: str, raw_yaml: str) -> RegisteredProduct | No
     return product
 
 
+def scoped_products(
+    github: GitHubIntegration,
+    facts_repository: str,
+    sha: str,
+    tree_paths: list[str],
+    products: Iterable[RegisteredProduct],
+) -> tuple[RegisteredProduct, ...]:
+    scope_paths = {
+        path
+        for product in products
+        for path in (
+            f"{FACTS_ROOT}/outline/{product.slug}/tool.yml",
+            f"{FACTS_ROOT}/data/{product.slug}.reach.json",
+        )
+    }
+    texts = base_tree(github, facts_repository, sha, frozenset(scope_paths.intersection(tree_paths))).texts
+    with register_checkout({path: text for path, text in texts.items() if text is not None}) as facts_dir:
+        return load_registered_products(facts_dir)
+
+
+def covering_product(
+    products: Iterable[RegisteredProduct], repository: str, changed_paths: list[str]
+) -> RegisteredProduct | None:
+    products_by_path_count: defaultdict[int, list[RegisteredProduct]] = defaultdict(list)
+    for product in products:
+        path_count = sum(is_path_in_product_scope(repository, path, product) for path in changed_paths)
+        products_by_path_count[path_count].append(product)
+    most_paths = max(products_by_path_count, default=0)
+    if most_paths * 2 <= len(changed_paths):
+        return None
+    leaders = products_by_path_count[most_paths]
+    if len(leaders) > 1:
+        raise FactsUnavailable(f"more than one product covers the change: {[leader.slug for leader in leaders]}")
+    return leaders[0]
+
+
 def register_texts(
     github: GitHubIntegration, facts_repository: str, sha: str, tree_paths: list[str], product_slug: str
 ) -> dict[str, str]:
@@ -233,17 +272,16 @@ def register_texts(
 
 
 def is_register_path(path: str, product_slug: str) -> bool:
-    product_root = f"{FACTS_ROOT}/{product_slug}"
     if path in (
         f"{FACTS_ROOT}/repos.yml",
-        f"{FACTS_ROOT}/products/{product_slug}.yml",
-        f"{product_root}/codes.yml",
-        f"{product_root}/docsmap.json",
+        f"{FACTS_ROOT}/data/{product_slug}.codes.yml",
+        f"{FACTS_ROOT}/data/{product_slug}.docsmap.json",
     ):
         return True
-    return PurePosixPath(path).match(f"{product_root}/facts/*.jsonl") or PurePosixPath(path).match(
-        f"{FACTS_ROOT}/seams/*/facts.json"
-    )
+    directory, _, name = path.rpartition("/")
+    if directory == f"{FACTS_ROOT}/outline/{product_slug}":
+        return name.endswith(".yml")
+    return directory == f"{FACTS_ROOT}/facts/{product_slug}" and name.endswith(".jsonl")
 
 
 @contextmanager
@@ -253,7 +291,22 @@ def register_checkout(texts: Mapping[str, str]) -> Iterator[Path]:
             target = Path(checkout) / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(text.encode("utf-8"))
-        yield Path(checkout) / FACTS_ROOT
+        try:
+            yield Path(checkout) / FACTS_ROOT
+        finally:
+            evict_from_unbounded_register_caches(Path(checkout).resolve())
+
+
+def evict_from_unbounded_register_caches(checkout: Path) -> None:
+    caches: tuple[dict[Any, Any], ...] = (
+        register_models._JSONL_SHARD_CACHE,
+        register_models._SEAM_SHARD_CACHE,
+        register_models._OUTLINE_REFS_CACHE,
+    )
+    for cache in caches:
+        for cache_key in list(cache):
+            if Path(cache_key[0]).is_relative_to(checkout):
+                cache.pop(cache_key, None)
 
 
 def require_readable(register: FactsRegister, product: RegisteredProduct) -> None:
@@ -308,6 +361,7 @@ def push_staged_change(
     raw_staged: bytes,
     source: SourceChange,
     *,
+    task_run_id: str,
     pull_request_number: int,
     changed_pages: frozenset[str],
 ) -> None:
@@ -322,16 +376,21 @@ def push_staged_change(
             register = load_register(facts_dir, product_slug)
             require_shard_surfaces(fact.surface for fact in register.facts.values())
             save_register(facts_dir, register)
-            normalized_texts = checkout_texts(facts_dir)
+            normalized_texts = saved_texts_with_read_docsmap_pins(facts_dir, base_texts, product_slug)
             require_lossless(base_texts, normalized_texts)
-            staged = pinned_to_source(read_staged_change(raw_staged, product_slug), source)
+            if task_run_id in register.settled_runs:
+                return
+            staged = replace(read_staged_change(raw_staged, product_slug), run_id=task_run_id)
+            staged = pinned_to_source(staged, register, source)
             staged = minted_on_head(staged, register)
             require_appliable(staged, register)
             staged = settled_on_pages(staged, register, changed_pages)
         require_quoted_pins(github, staged, register, source.repository)
         with refused_when_unparseable("staged_change_not_appliable"):
             apply_staged_change(facts_dir, staged, pull_request_number)
-            head_texts = checkout_texts(facts_dir)
+            head_texts = saved_texts_with_read_docsmap_pins(facts_dir, base_texts, product_slug)
+            save_register(facts_dir, load_register(facts_dir, product_slug))
+            require_lossless(head_texts, saved_texts_with_read_docsmap_pins(facts_dir, base_texts, product_slug))
             guard_register_texts(
                 product_slug,
                 register.prefix,
@@ -339,7 +398,7 @@ def push_staged_change(
                 head_texts=product_texts(head_texts, product_slug),
             )
     change = WriterChange(
-        written={path: text.encode("utf-8") for path, text in head_texts.items() if text != base_texts.get(path)},
+        written={path: text.encode("utf-8") for path, text in head_texts.items() if text != normalized_texts.get(path)},
         deleted=frozenset(base_texts) - frozenset(head_texts),
         patches={},
     )
@@ -352,7 +411,7 @@ def push_staged_change(
 
 
 def product_texts(texts: Mapping[str, str], product_slug: str) -> dict[str, str]:
-    return {path: text for path, text in texts.items() if path.startswith(f"{FACTS_ROOT}/{product_slug}/")}
+    return {path: text for path, text in texts.items() if is_register_path(path, product_slug)}
 
 
 def require_shard_surfaces(surfaces: Iterable[str]) -> None:
@@ -368,20 +427,41 @@ def checkout_texts(facts_dir: Path) -> dict[str, str]:
     }
 
 
+def saved_texts_with_read_docsmap_pins(
+    facts_dir: Path, base_texts: Mapping[str, str], product_slug: str
+) -> dict[str, str]:
+    texts = checkout_texts(facts_dir)
+    docsmap_path = f"{FACTS_ROOT}/data/{product_slug}.docsmap.json"
+    docsmap = json.loads(texts[docsmap_path])
+    docsmap["pins"] = json.loads(base_texts[docsmap_path]).get("pins", docsmap["pins"])
+    return {**texts, docsmap_path: json.dumps(docsmap, indent=2, ensure_ascii=False) + "\n"}
+
+
 def require_lossless(base_texts: Mapping[str, str], saved_texts: Mapping[str, str]) -> None:
-    if not is_kept(register_document(base_texts), register_document(saved_texts)):
-        raise FactsPushRefused("register_not_lossless")
-
-
-def register_document(texts: Mapping[str, str]) -> dict[str, object]:
-    document: dict[str, object] = {}
-    fact_rows: list[dict] = []
-    for path, text in texts.items():
-        if path.endswith(".jsonl"):
-            fact_rows.extend(strict_json_load(line) for line in text.splitlines() if line.strip())
+    for path, base_text in base_texts.items():
+        saved_text = saved_texts.get(path)
+        if saved_text == base_text:
             continue
-        document[path] = keyed_document(strict_json_load(text) if path.endswith(".json") else strict_yaml_load(text))
-    return {**document, "facts": keyed_rows(fact_rows, "code")}
+        if saved_text is None or not is_kept(register_document(path, base_text), register_document(path, saved_text)):
+            raise FactsPushRefused("register_not_lossless")
+
+
+def register_document(path: str, text: str) -> object:
+    if path.endswith(".jsonl"):
+        return [strict_json_load(line) for line in text.splitlines() if line.strip()]
+    if path.endswith(".json"):
+        return without_derived_fields(strict_json_load(text))
+    return without_derived_fields(strict_yaml_load(text))
+
+
+def without_derived_fields(document: object) -> object:
+    if not isinstance(document, dict):
+        return document
+    kept = {key: value for key, value in document.items() if key not in DERIVED_FIELDS}
+    retired_leaves = kept.get("retiredLeaves")
+    if isinstance(retired_leaves, list):
+        kept["retiredLeaves"] = sorted(retired_leaves, key=lambda leaf: str(leaf["code"]))
+    return kept
 
 
 def strict_json_load(text: str) -> Any:
@@ -393,32 +473,6 @@ def uniquely_keyed(pairs: list[tuple[str, object]]) -> dict[str, object]:
     if len(by_key) != len(pairs):
         raise FactsPushRefused("register_not_lossless")
     return by_key
-
-
-def keyed_document(parsed: object) -> object:
-    if not isinstance(parsed, dict):
-        return parsed
-    return {
-        key: sorted(value, key=str)
-        if key in ("codes", "leafCodes") and isinstance(value, list)
-        else keyed_pieces(value)
-        for key, value in parsed.items()
-    }
-
-
-def keyed_pieces(value: object) -> object:
-    if not isinstance(value, dict):
-        return value
-    if isinstance(value.get("pieces"), list):
-        return {**value, "pieces": keyed_rows(value["pieces"], "claimId")}
-    return {key: keyed_pieces(nested) for key, nested in value.items()}
-
-
-def keyed_rows(rows: list, key: str) -> dict[str, object]:
-    rows_by_key: dict[str, object] = {str(row[key]): row for row in rows if isinstance(row, dict) and row.get(key)}
-    if len(rows_by_key) != len(rows):
-        raise FactsPushRefused("register_not_lossless")
-    return rows_by_key
 
 
 def is_kept(base: object, saved: object) -> bool:
@@ -435,29 +489,29 @@ def is_kept(base: object, saved: object) -> bool:
     return base == saved
 
 
-def pinned_to_source(staged: StagedFactsChange, source: SourceChange) -> StagedFactsChange:
+def pinned_to_source(staged: StagedFactsChange, register: FactsRegister, source: SourceChange) -> StagedFactsChange:
     return replace(
         staged,
         source_repository=source.repository,
         source_commit_sha=source.commit_sha,
-        proposed=tuple(replace(fact, pins=source_pins(fact.pins, source)) for fact in staged.proposed),
-        updating=tuple(replace(fact, pins=source_pins(fact.pins, source)) for fact in staged.updating),
+        proposed=tuple(replace(fact, pins=source_pins(fact.pins, register, source)) for fact in staged.proposed),
+        updating=tuple(replace(fact, pins=source_pins(fact.pins, register, source)) for fact in staged.updating),
     )
 
 
-def source_pins(pins: tuple[Pin, ...], source: SourceChange) -> tuple[Pin, ...]:
+def source_pins(pins: tuple[Pin, ...], register: FactsRegister, source: SourceChange) -> tuple[Pin, ...]:
     if source.repository is None or source.commit_sha is None:
         return pins
-    commit_sha, repository = source.commit_sha, source.repository
+    commit_sha, repository = source.commit_sha, source.repository.lower()
     return tuple(
-        replace(pin, commit=commit_sha) if pin_repository(pin.repo, repository) == repository.lower() else pin
-        for pin in pins
+        replace(pin, commit=commit_sha) if pin_repository(pin.repo, register) == repository else pin for pin in pins
     )
 
 
-def pin_repository(pin_repo: str, source_repository: str) -> str:
-    owner = source_repository.split("/", 1)[0]
-    return (pin_repo if "/" in pin_repo else f"{owner}/{pin_repo}").lower()
+def pin_repository(pin_repo: str, register: FactsRegister) -> str:
+    if "/" in pin_repo:
+        return pin_repo.lower()
+    return register.repo_slugs.get(normalize_repo_key(pin_repo, register.repos), pin_repo).lower()
 
 
 def minted_on_head(staged: StagedFactsChange, register: FactsRegister) -> StagedFactsChange:
@@ -474,17 +528,19 @@ def minted_on_head(staged: StagedFactsChange, register: FactsRegister) -> Staged
     }
 
     def head_codes(codes: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(proposals[code].code if code in proposals else code for code in codes)
+        return tuple(proposals[code].code if code in proposals else code for code in codes if code not in retired_codes)
 
     return replace(
         staged,
         proposed=tuple(proposals.values()),
         retired=tuple(
             replace(
-                retirement, replaced_by=head_codes((retirement.replaced_by,))[0] if retirement.replaced_by else None
+                retirement,
+                replaced_by=next(iter(head_codes((retirement.replaced_by,))), None) if retirement.replaced_by else None,
+                unbound_claims=(),
             )
             for retirement in staged.retired
-            if retirement.code not in proposed_codes
+            if retirement.code not in proposed_codes and retirement.code not in register.retired
         ),
         bindings=tuple(
             minted_binding(replace(binding, codes=head_codes(binding.codes)), head) for binding in staged.bindings
@@ -499,8 +555,7 @@ def require_unique(identifiers: Iterable[str]) -> None:
 
 
 def minted_proposal(proposal: StagedFactProposal, head: FactsRegister) -> StagedFactProposal:
-    pushed_codes = (code for code, fact in head.facts.items() if holds_proposal(fact, proposal))
-    code = next(pushed_codes, None) or mint_fact_code(head, proposal.surface)
+    code = mint_fact_code(head, proposal.surface)
     head.facts[code] = Fact(
         code=code,
         state=FactState.FRESH,
@@ -512,20 +567,10 @@ def minted_proposal(proposal: StagedFactProposal, head: FactsRegister) -> Staged
     return replace(proposal, code=code)
 
 
-def holds_proposal(fact: Fact, proposal: StagedFactProposal) -> bool:
-    return (fact.surface, fact.summary, fact.pins, fact.flag) == (
-        proposal.surface,
-        proposal.summary,
-        proposal.pins,
-        proposal.flag,
-    )
-
-
 def minted_binding(binding: StagedClaimBinding, head: FactsRegister) -> StagedClaimBinding:
     if binding.existed_before_run:
         return binding
-    pushed_ids = (claim.claim_id for claim in head.claims.values() if holds_binding(claim, binding))
-    claim_id = next(pushed_ids, None) or mint_claim_id(head)
+    claim_id = mint_claim_id(head)
     head.claims[claim_id] = Claim(
         claim_id=claim_id,
         page=binding.page,
@@ -535,15 +580,6 @@ def minted_binding(binding: StagedClaimBinding, head: FactsRegister) -> StagedCl
         codes=binding.codes,
     )
     return replace(binding, claim_id=claim_id)
-
-
-def holds_binding(claim: Claim, binding: StagedClaimBinding) -> bool:
-    return (claim.page, claim.line, claim.text, claim.codes) == (
-        binding.page,
-        binding.line,
-        binding.text,
-        binding.codes,
-    )
 
 
 def settled_on_pages(
@@ -583,10 +619,10 @@ def require_appliable(staged: StagedFactsChange, register: FactsRegister) -> Non
         current = register.facts.get(edit.code)
         if current is None:
             raise FactsPushRefused("updated_code_not_live")
-        if (current.summary, current.pins) not in ((edit.prev_summary, edit.prev_pins), (edit.summary, edit.pins)):
+        if (current.summary, current.pins) != (edit.prev_summary, edit.prev_pins):
             raise FactsPushRefused("updated_fact_moved")
     for retirement in staged.retired:
-        if retirement.code not in register.facts and retirement.code not in register.retired:
+        if retirement.code not in register.facts:
             raise FactsPushRefused("retired_code_unknown")
     for binding in staged.bindings:
         if binding.existed_before_run:
@@ -604,12 +640,12 @@ def require_quoted_pins(
     changed_facts: tuple[StagedFactProposal | StagedFactEdit, ...] = (*staged.proposed, *staged.updating)
     if not all(fact.summary.strip() and fact.pins for fact in changed_facts):
         raise FactsPushRefused("fact_without_a_pin")
-    known_commits = register_commits(register, source_repository)
+    known_commits = register_commits(register)
     known_commits[source_repository.lower()].add(str(staged.source_commit_sha))
     pins_by_tree: defaultdict[tuple[str, str], list[Pin]] = defaultdict(list)
     for fact in changed_facts:
         for pin in fact.pins:
-            repository = pin_repository(pin.repo, source_repository)
+            repository = pin_repository(pin.repo, register)
             if pin.commit not in known_commits[repository]:
                 raise FactsPushRefused("pin_commit_unknown")
             pins_by_tree[(repository, pin.commit)].append(pin)
@@ -619,19 +655,19 @@ def require_quoted_pins(
             raise FactsPushRefused("quote_not_in_pinned_file")
 
 
-def register_commits(register: FactsRegister, source_repository: str) -> defaultdict[str, set[str]]:
+def register_commits(register: FactsRegister) -> defaultdict[str, set[str]]:
     commits: defaultdict[str, set[str]] = defaultdict(set)
     for repo, commit_sha in register.repos.items():
-        commits[pin_repository(repo, source_repository)].add(commit_sha)
+        commits[pin_repository(repo, register)].add(commit_sha)
     for fact in register.facts.values():
         for pin in fact.pins:
-            commits[pin_repository(pin.repo, source_repository)].add(pin.commit)
+            commits[pin_repository(pin.repo, register)].add(pin.commit)
     return commits
 
 
 def apply_staged_change(facts_dir: Path, staged: StagedFactsChange, pull_request_number: int) -> None:
     staged_path = facts_dir.parent / FACTS_CHANGE_ARTIFACT_NAME
-    dump_staged_change(replace(staged, retired=()), staged_path)
+    dump_staged_change(staged, staged_path)
     settle_derived_pull_request_in_python(
         workspace=FactsWorkspace(facts_dir=facts_dir, docs_dir=facts_dir, source_dirs={}, role=CallerRole.SERVER),
         product=staged.product,
@@ -640,20 +676,3 @@ def apply_staged_change(facts_dir: Path, staged: StagedFactsChange, pull_request
         merged=True,
         staged_path=staged_path,
     )
-    retire_staged_facts(facts_dir, staged)
-
-
-def retire_staged_facts(facts_dir: Path, staged: StagedFactsChange) -> None:
-    register = load_register(facts_dir, staged.product)
-    for retirement in staged.retired:
-        if retirement.code not in register.facts:
-            continue
-        retire_fact_code(
-            register,
-            retirement.code,
-            reason=retirement.reason,
-            retired_at=datetime.now(UTC).date().isoformat(),
-            replaced_by=retirement.replaced_by,
-            run_id=staged.run_id,
-        )
-    save_register(facts_dir, register)

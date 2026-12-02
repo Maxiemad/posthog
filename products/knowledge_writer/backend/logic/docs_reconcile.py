@@ -211,7 +211,7 @@ def reconcile_candidates(register: FactsRegister) -> list[PageCandidate]:
     claims_by_page: defaultdict[str, list[ClaimCandidate]] = defaultdict(list)
     for claim in register.claims.values():
         facts = tuple(register.facts[code] for code in claim.codes if code in register.facts)
-        if claim.state in UNSETTLED_CLAIM_STATES and len(facts) == len(claim.codes) and are_provable(facts):
+        if claim.state in UNSETTLED_CLAIM_STATES and len(facts) == len(claim.codes) and are_provable(facts, register):
             claims_by_page[claim.page].append(ClaimCandidate(claim=claim, facts=facts))
     candidates = [
         PageCandidate(page=page, claims=tuple(sorted(claims, key=reconcile_order)))
@@ -222,14 +222,14 @@ def reconcile_candidates(register: FactsRegister) -> list[PageCandidate]:
     )
 
 
-def are_provable(facts: tuple[Fact, ...]) -> bool:
+def are_provable(facts: tuple[Fact, ...], register: FactsRegister) -> bool:
     pins = [pin for fact in facts for pin in fact.pins]
     is_flagged = any(fact.flag for fact in facts)
-    return bool(pins) and not is_flagged and all(is_source_repository(pin.repo) for pin in pins)
+    return bool(pins) and not is_flagged and all(is_source_repository(pin.repo, register) for pin in pins)
 
 
-def is_source_repository(pin_repo: str) -> bool:
-    return pin_repository(pin_repo, SOURCE_REPOSITORY) == SOURCE_REPOSITORY.lower()
+def is_source_repository(pin_repo: str, register: FactsRegister) -> bool:
+    return pin_repository(pin_repo, register) == SOURCE_REPOSITORY.lower()
 
 
 def reconcile_order(candidate: ClaimCandidate) -> tuple[bool, str]:

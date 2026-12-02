@@ -24,8 +24,10 @@ from products.knowledge_writer.backend.logic.facts_store import read_available_f
 from products.knowledge_writer.backend.logic.grounding import MAX_GROUNDING_SOURCE_CHARACTERS
 from products.knowledge_writer.backend.logic.records import SourceChange, source_change_of
 from products.knowledge_writer.backend.tests.test_facts_store import (
+    DOCSMAP_FILE,
     LIMITS_FILE,
-    OBSERVABILITY_PAGE,
+    OVERVIEW_PAGE,
+    PRODUCT,
     SOURCE_REPOSITORY,
     WRITER,
     FakeGitHub,
@@ -33,13 +35,12 @@ from products.knowledge_writer.backend.tests.test_facts_store import (
     sample_register_files,
 )
 
-DOCSMAP_FILE = "facts/ai-observability/docsmap.json"
-API_FACTS_FILE = "facts/ai-observability/facts/api.jsonl"
+API_FACTS_FILE = "facts/facts/sample-product/api.jsonl"
 SOURCE_HEAD = "d" * 40
-LIMIT_CLAIM_ID = "CLM-ai-obs-003"
-CURRENT_LIMIT = "pub const AI_MAX_BYTES: usize = 12_000_000;"
-VALIDATION_SENTENCE = "PostHog validates `$ai_generation` event properties before ingestion."
-OUTDATED_SENTENCE = "AI events support payloads up to 5 MB by default."
+LIMIT_CLAIM_ID = "CLM-002"
+CURRENT_LIMIT = "pub const MAX_BATCH_BYTES: usize = 12_000_000;"
+VALIDATION_SENTENCE = "The service validates `$batch_item` properties before ingestion."
+OUTDATED_SENTENCE = "Batch requests support payloads up to 5 MB by default."
 
 
 class ReconcileGitHub(FakeGitHub):
@@ -47,7 +48,7 @@ class ReconcileGitHub(FakeGitHub):
         super().__init__(files)
         self.source_files = {
             LIMITS_FILE: f"{CURRENT_LIMIT}\n",
-            OBSERVABILITY_PAGE: f"## Events and limits\n\n{OUTDATED_SENTENCE}\n\n{VALIDATION_SENTENCE}\n",
+            OVERVIEW_PAGE: f"## Events and limits\n\n{OUTDATED_SENTENCE}\n\n{VALIDATION_SENTENCE}\n",
         }
 
     def _gh_graphql(self, query: str, variables: dict[str, Any], *, endpoint: str) -> dict[str, Any]:
@@ -84,8 +85,8 @@ class FakeCache(dict[str, object]):
 def set_claim(github: FakeGitHub, claim_id: str, **piece_fields: Any) -> None:
     files = github.files_by_commit[github.head]
     docsmap = json.loads(files[DOCSMAP_FILE])
-    for piece in docsmap["pages"][OBSERVABILITY_PAGE]["pieces"]:
-        if piece["claimId"] == claim_id:
+    for piece in docsmap["pages"][0]["pieces"]:
+        if piece["claimCodes"] == [claim_id]:
             piece.update(piece_fields)
     files[DOCSMAP_FILE] = json.dumps(docsmap)
 
@@ -132,7 +133,7 @@ def test_a_claim_the_current_code_contradicts_starts_one_run_on_its_products_fac
 
     (request,), _ = reconciled(github)
 
-    assert request.suggested_page_urls == ("https://posthog.com/docs/ai-engineering/observability",)
+    assert request.suggested_page_urls == ("https://posthog.com/docs/sample-product/overview",)
     assert OUTDATED_SENTENCE in request.evidence and CURRENT_LIMIT in request.evidence
     source = source_change_of(request)
     assert source == SourceChange(
@@ -140,11 +141,11 @@ def test_a_claim_the_current_code_contradicts_starts_one_run_on_its_products_fac
         commit_sha=SOURCE_HEAD,
         author_login="octocat",
         paths=(LIMITS_FILE,),
-        product="ai-observability",
+        product=PRODUCT,
     )
     reader = cast(GitHubIntegration, github)
     facts = read_available_facts(WRITER, replace(source, paths=("outside/the/product.py",)), reader, reader)
-    assert facts is not None and facts.product_slug == "ai-observability"
+    assert facts is not None and facts.product_slug == PRODUCT
     assert reconciled(github) == ([], 0)
 
 
@@ -153,9 +154,9 @@ def test_a_claim_that_cannot_be_checked_starts_nothing(github: ReconcileGitHub, 
     set_claim(github, LIMIT_CLAIM_ID, state="fresh" if skipped == "fresh" else "contradicted")
     files = github.files_by_commit[github.head]
     if skipped == "flagged fact":
-        files[API_FACTS_FILE] = files[API_FACTS_FILE].replace('"flag": null', '"flag": "ai-limits"')
+        files[API_FACTS_FILE] = files[API_FACTS_FILE].replace('"feature_flags": ""', '"feature_flags": "batch-limits"')
     if skipped == "sentence gone":
-        github.source_files[OBSERVABILITY_PAGE] = "AI events support payloads up to 12 MB by default."
+        github.source_files[OVERVIEW_PAGE] = "Batch requests support payloads up to 12 MB by default."
     if skipped == "file gone":
         del github.source_files[LIMITS_FILE]
     if skipped == "file too large":
@@ -167,7 +168,7 @@ def test_a_claim_that_cannot_be_checked_starts_nothing(github: ReconcileGitHub, 
 @pytest.mark.parametrize("answers_every_claim", [False, True])
 def test_a_judged_page_is_not_judged_again_while_held(github: ReconcileGitHub, answers_every_claim: bool) -> None:
     set_claim(github, LIMIT_CLAIM_ID, state="stale")
-    quote = "pub const AI_MAX_BYTES: usize = 99;"
+    quote = "pub const MAX_BATCH_BYTES: usize = 99;"
 
     assert reconciled(github, quote=quote, answers_every_claim=answers_every_claim) == ([], 1)
     assert reconciled(github) == ([], 0)
@@ -219,7 +220,7 @@ def test_reconcile_runs_only_with_a_reviewer_the_flag_and_free_slots(
 
 def test_files_that_do_not_fit_together_are_judged_apart(github: ReconcileGitHub) -> None:
     set_claim(github, LIMIT_CLAIM_ID, state="contradicted")
-    set_claim(github, "CLM-ai-obs-014", state="contradicted")
-    github.source_files["rust/capture/src/ai.rs"] = "x" * (MAX_GROUNDING_SOURCE_CHARACTERS - 100)
+    set_claim(github, "CLM-001", state="contradicted")
+    github.source_files["src/ingest/validator.rs"] = "x" * (MAX_GROUNDING_SOURCE_CHARACTERS - 100)
 
     assert reconciled(github, quote=None) == ([], 2)

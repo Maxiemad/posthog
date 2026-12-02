@@ -1119,8 +1119,8 @@ def _validate_settle_preconditions(
     staged: StagedFactsChange,
     payload: SettleInput,
 ) -> None:
-    if payload.pr_number <= 0:
-        raise FactsValidationError(f"Invalid PR number {payload.pr_number}; expected a positive integer.")
+    if payload.pr_number < 0:
+        raise FactsValidationError(f"Invalid PR number {payload.pr_number}; expected zero or a positive integer.")
     if payload.run_id in register.settled_runs:
         prior = register.settled_runs[payload.run_id]
         raise FactsValidationError(

@@ -56,6 +56,7 @@ from .records import (
     BASE_SHA_STATE_KEY,
     DOCS_CONTENT_ROOT_STATE_KEY,
     DRAFT_CONTENT_STATE_KEY,
+    FACTS_BASE_BRANCH_STATE_KEY,
     HEAD_BRANCH_STATE_KEY,
     PRODUCT_SLUG_STATE_KEY,
     PULL_REQUEST_FAILURE_STATE_KEY,
@@ -450,12 +451,14 @@ def push_facts_change(
     github = docs_github(team_id, writer.facts_repository.split("/", 1)[0], priority=Priority.CRITICAL)
     if github is None:
         raise WriterPullRequestFailed("knowledge writer has no GitHub integration for its facts repository")
+    launched_branch = tasks_facade.read_task_state_entry(task_id, team_id, FACTS_BASE_BRANCH_STATE_KEY)
     push_staged_change(
         github,
-        writer,
+        replace(writer, facts_branch=str(launched_branch or writer.facts_branch)),
         product_slug,
         read_facts_change(task_run_id, task_id, team_id, storage_path),
         stored_source_change(tasks_facade.read_task_state_entry(task_id, team_id, SOURCE_CHANGE_STATE_KEY)),
+        task_run_id=task_run_id,
         pull_request_number=pull_request_number,
         changed_pages=changed_pages,
     )

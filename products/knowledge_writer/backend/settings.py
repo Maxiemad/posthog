@@ -72,6 +72,10 @@ def writer_settings() -> WriterSettings | None:
     return writer
 
 
+def reconcile_reviewer_login() -> str:
+    return get_from_env("KNOWLEDGE_WRITER_RECONCILE_REVIEWER", "").strip()
+
+
 def configured_writer() -> WriterSettings | None:
     team_id = configured_writer_team_id()
     user_id = get_from_env("KNOWLEDGE_WRITER_USER_ID", optional=True, type_cast=int)

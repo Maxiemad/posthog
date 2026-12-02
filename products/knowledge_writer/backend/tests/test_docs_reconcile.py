@@ -14,7 +14,12 @@ from posthog.models.integration import GitHubIntegration
 
 from products.knowledge_writer.backend.facade.contracts import AdapterVerdict, DocsRequest, IntakeOutcome
 from products.knowledge_writer.backend.logic import docs_reconcile
-from products.knowledge_writer.backend.logic.docs_reconcile import ClaimCheck, ClaimChecks, start_reconcile_runs
+from products.knowledge_writer.backend.logic.docs_reconcile import (
+    ClaimCheck,
+    ClaimChecks,
+    reconcile_docs,
+    start_reconcile_runs,
+)
 from products.knowledge_writer.backend.logic.facts_store import read_available_facts
 from products.knowledge_writer.backend.logic.grounding import MAX_GROUNDING_SOURCE_CHARACTERS
 from products.knowledge_writer.backend.logic.records import SourceChange, source_change_of
@@ -72,6 +77,9 @@ class FakeCache(dict[str, object]):
     def set(self, key: str, value: object, timeout: float) -> None:
         self[key] = value
 
+    def delete(self, key: str) -> None:
+        self.pop(key, None)
+
 
 def set_claim(github: FakeGitHub, claim_id: str, **piece_fields: Any) -> None:
     files = github.files_by_commit[github.head]
@@ -83,14 +91,19 @@ def set_claim(github: FakeGitHub, claim_id: str, **piece_fields: Any) -> None:
 
 
 def reconciled(
-    github: FakeGitHub, *, quote: str | None = CURRENT_LIMIT, answers_every_claim: bool = True
+    github: FakeGitHub,
+    *,
+    quote: str | None = CURRENT_LIMIT,
+    answers_every_claim: bool = True,
+    status: str = "started",
+    has_budget: bool = True,
 ) -> tuple[list[DocsRequest], int]:
     submitted: list[DocsRequest] = []
 
     def submit(verdict: AdapterVerdict, *, team_id: int) -> IntakeOutcome:
         assert verdict.request is not None
         submitted.append(verdict.request)
-        return IntakeOutcome(status="started")
+        return IntakeOutcome(status=status)
 
     def judge(client: object, output_format: object, *, content: str, **kwargs: Any) -> ClaimChecks:
         claim_ids = re.findall(r"^(CLM-[\w-]+): ", content, re.MULTILINE) if answers_every_claim else []
@@ -102,10 +115,12 @@ def reconciled(
         patch.object(docs_reconcile, "docs_github", return_value=reader),
         patch.object(docs_reconcile, "source_repository_github", return_value=reader),
         patch.object(docs_reconcile, "submit", submit),
+        patch.object(docs_reconcile, "has_reconcile_budget", return_value=has_budget),
         patch.object(docs_reconcile, "build_anthropic_client"),
         patch.object(docs_reconcile, "parse_structured_output", side_effect=judge) as judged,
     ):
-        assert start_reconcile_runs(WRITER, "octocat", limit=2) == len(submitted)
+        started_count = start_reconcile_runs(WRITER, "octocat", limit=2)
+    assert started_count == (len(submitted) if status == "started" else 0)
     return submitted, judged.call_count
 
 
@@ -149,12 +164,57 @@ def test_a_claim_that_cannot_be_checked_starts_nothing(github: ReconcileGitHub, 
     assert reconciled(github) == ([], 0)
 
 
-def test_only_a_complete_judgement_holds_the_page(github: ReconcileGitHub) -> None:
+@pytest.mark.parametrize("answers_every_claim", [False, True])
+def test_a_judged_page_is_not_judged_again_while_held(github: ReconcileGitHub, answers_every_claim: bool) -> None:
     set_claim(github, LIMIT_CLAIM_ID, state="stale")
+    quote = "pub const AI_MAX_BYTES: usize = 99;"
 
-    assert reconciled(github, answers_every_claim=False) == ([], 1)
-    assert reconciled(github, quote="pub const AI_MAX_BYTES: usize = 99;") == ([], 1)
+    assert reconciled(github, quote=quote, answers_every_claim=answers_every_claim) == ([], 1)
     assert reconciled(github) == ([], 0)
+
+
+@pytest.mark.parametrize("blocked_by", ["capped", "no budget"])
+def test_a_page_whose_run_could_not_start_is_tried_again(github: ReconcileGitHub, blocked_by: str) -> None:
+    set_claim(github, LIMIT_CLAIM_ID, state="contradicted")
+
+    if blocked_by == "capped":
+        reconciled(github, status="capped")
+    if blocked_by == "no budget":
+        assert reconciled(github, has_budget=False) == ([], 1)
+
+    assert len(reconciled(github)[0]) == 1
+
+
+@pytest.mark.parametrize(
+    ("reviewer", "is_flag_on", "open_pull_requests", "in_flight", "starts"),
+    [
+        ("octocat", True, [object()] * 2, 2, True),
+        ("octocat", True, [object()] * 2, 3, False),
+        ("octocat", True, None, 0, False),
+        ("octocat", False, [], 0, False),
+        ("", True, [], 0, False),
+    ],
+)
+def test_reconcile_runs_only_with_a_reviewer_the_flag_and_free_slots(
+    monkeypatch: pytest.MonkeyPatch,
+    reviewer: str,
+    is_flag_on: bool,
+    open_pull_requests: list[object] | None,
+    in_flight: int,
+    starts: bool,
+) -> None:
+    monkeypatch.setenv("KNOWLEDGE_WRITER_RECONCILE_REVIEWER", reviewer)
+    with (
+        patch.object(docs_reconcile, "writer_settings", return_value=WRITER),
+        patch.object(docs_reconcile, "Team"),
+        patch.object(docs_reconcile, "is_derived_knowledge_enabled", return_value=is_flag_on),
+        patch.object(docs_reconcile, "open_writer_pull_requests", return_value=open_pull_requests),
+        patch.object(docs_reconcile, "in_flight_writer_run_count", return_value=in_flight),
+        patch.object(docs_reconcile, "start_reconcile_runs", return_value=0) as started,
+    ):
+        reconcile_docs()
+
+    assert started.called == starts
 
 
 def test_files_that_do_not_fit_together_are_judged_apart(github: ReconcileGitHub) -> None:

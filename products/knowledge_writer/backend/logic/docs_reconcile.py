@@ -13,24 +13,36 @@ from posthog.dataclasses import frozen
 from posthog.egress.limiter.policies import Priority
 from posthog.llm.gateway_client import build_anthropic_client, trace_id_from_seed
 from posthog.models.integration import GitHubIntegration
+from posthog.models.team import Team
 
 from ...facts_cli.models import FactsRegister
 from ...facts_cli.types import Claim, ClaimState, Fact
 from ...merge_check.judge import JUDGE_AI_PRODUCT, JUDGE_MODEL, Declined, parse_structured_output
 from ..facade.contracts import AdapterVerdict, DocsRequest
 from ..facade.enums import DocsChangeKind, DocsRequestSource
-from ..settings import WriterSettings, docs_source_for
+from ..settings import WriterSettings, docs_source_for, reconcile_reviewer_login, writer_settings
+from .caps import OPEN_PULL_REQUEST_CAP, in_flight_writer_run_count
 from .docs_pages import docs_folder_page_key, is_quoted, normalized
 from .facts_store import UNSETTLED_CLAIM_STATES, FactsUnavailable, pin_repository, readable_registers
 from .grounding import MAX_GROUNDING_SOURCE_CHARACTERS, joined_files, read_files
 from .intake import WriterLaunchDeferred, facts_github, submit
-from .pull_requests import GITHUB_READ_ERRORS, docs_github, source_repository_github
+from .product_scope import is_derived_knowledge_enabled
+from .pull_requests import (
+    GITHUB_READ_ERRORS,
+    OpenPullRequestsUnavailable,
+    docs_github,
+    open_writer_pull_requests,
+    source_repository_github,
+)
 from .routing import SOURCE_REPOSITORY
 from .server_commit import DocsCommitFailed, base_tree, docs_branch_head
 from .writer_change import docs_folders_of
 
 logger = structlog.get_logger(__name__)
 
+MAX_RUNS_PER_RECONCILE = 2
+MAX_PAGES_PER_RECONCILE = 20
+MAX_UNDECIDED_PAGES_PER_RECONCILE = 3
 MAX_CLAIMS_PER_JUDGEMENT = 20
 JUDGE_TIMEOUT_SECONDS = 120
 JUDGE_MAX_RETRIES = 0
@@ -79,6 +91,30 @@ class ClaimChecks(BaseModel):
     claims: list[ClaimCheck]
 
 
+def reconcile_docs() -> None:
+    writer = writer_settings()
+    reviewer_login = reconcile_reviewer_login()
+    if writer is None or not reviewer_login:
+        logger.info("knowledge_writer_docs_reconcile_skipped", reason="unconfigured")
+        return
+    team = Team.objects.filter(id=writer.team_id).first()
+    if not is_derived_knowledge_enabled(team, facts_repository=writer.facts_repository):
+        logger.info("knowledge_writer_docs_reconcile_skipped", reason="flag_off")
+        return
+    if not has_reconcile_budget(writer):
+        logger.info("knowledge_writer_docs_reconcile_skipped", reason="no_budget")
+        return
+    started_count = start_reconcile_runs(writer, reviewer_login, limit=MAX_RUNS_PER_RECONCILE)
+    logger.info("knowledge_writer_docs_reconcile_finished", started=started_count)
+
+
+def has_reconcile_budget(writer: WriterSettings) -> bool:
+    open_pull_requests = open_writer_pull_requests(writer)
+    if open_pull_requests is None:
+        return False
+    return len(open_pull_requests) + in_flight_writer_run_count(writer) < OPEN_PULL_REQUEST_CAP // 2
+
+
 def start_reconcile_runs(writer: WriterSettings, reviewer_login: str, *, limit: int) -> int:
     ledger_github = facts_github(writer)
     docs = repository_head(
@@ -94,6 +130,8 @@ def start_reconcile_runs(writer: WriterSettings, reviewer_login: str, *, limit: 
         for request in reconcile_requests(
             writer, reviewer_login, ledger_github=ledger_github, docs=docs, source=source
         ):
+            if not has_reconcile_budget(writer):
+                break
             outcome = submit(reconcile_verdict(request), team_id=writer.team_id)
             if outcome.status in RUN_REFUSED_STATUSES:
                 break
@@ -101,7 +139,7 @@ def start_reconcile_runs(writer: WriterSettings, reviewer_login: str, *, limit: 
             started_count += outcome.status == "started"
             if started_count >= limit:
                 break
-    except (FactsUnavailable, WriterLaunchDeferred) as deferred:
+    except (FactsUnavailable, OpenPullRequestsUnavailable, WriterLaunchDeferred) as deferred:
         logger.warning("knowledge_writer_docs_reconcile_deferred", team_id=writer.team_id, reason=str(deferred))
     return started_count
 
@@ -139,22 +177,31 @@ def reconcile_requests(
     docs: RepositoryHead,
     source: RepositoryHead,
 ) -> Iterator[DocsRequest]:
+    visited_page_count = 0
+    undecided_page_count = 0
     for register in readable_registers(writer, ledger_github):
         for candidate in reconcile_candidates(register):
             page_key = docs_folder_page_key(candidate.page, docs_folders_of(writer, None))
             page_url = f"{docs_source_for(writer.docs_repository).docs_url_prefix}{page_key}"
             if page_key is None or cache.get(page_hold_key(page_url)):
                 continue
+            if visited_page_count >= MAX_PAGES_PER_RECONCILE:
+                return
+            visited_page_count += 1
+            hold_page(page_url)
             try:
                 confirmed = confirmed_claims(candidate, docs, source)
             except PAGE_READ_ERRORS:
                 logger.warning("knowledge_writer_docs_reconcile_page_unread", page=candidate.page, exc_info=True)
-                continue
+                confirmed = None
             if confirmed is None:
+                undecided_page_count += 1
+                if undecided_page_count >= MAX_UNDECIDED_PAGES_PER_RECONCILE:
+                    return
                 continue
             if not confirmed:
-                hold_page(page_url)
                 continue
+            cache.delete(page_hold_key(page_url))
             yield reconcile_request(
                 candidate.page, page_url, confirmed, register.product, reviewer_login=reviewer_login, source=source
             )

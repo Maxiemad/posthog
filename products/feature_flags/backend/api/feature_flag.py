@@ -2947,8 +2947,6 @@ class FeatureFlagSerializer(
         )
         rollback_input.is_valid(raise_exception=True)
         rollback_change: ExposureChange | None = None
-        tombstones_key = False
-        restores_key = False
         # Prevent DRF from attempting to set reverse FK relation directly
         validated_data.pop("evaluation_contexts", None)
 
@@ -2977,14 +2975,6 @@ class FeatureFlagSerializer(
             # here keeps the guard reading live state if the annotation ever widens.
             if teams_gating_replay_on_flag(instance, key=instance.key).exists():
                 raise exceptions.ValidationError(REPLAY_GATE_DELETE_ERROR)
-
-            # If the flag is linked to any experiment, rename the key to free it up.
-            # Append ID to the key when soft-deleting to prevent key conflicts.
-            # Experiments reference the flag by FK, so referential integrity is preserved.
-            tombstones_key = instance.experiment_set.exists()
-
-        if "deleted" in validated_data and validated_data["deleted"] is False:
-            restores_key = True
 
         # Check for dependency conflicts when disabling a flag
         if "active" in validated_data and validated_data["active"] is False and instance.active is True:
@@ -3065,9 +3055,14 @@ class FeatureFlagSerializer(
                 # from `original_flag` as the client's change, so a server-set value there conflicts with every
                 # change another writer made to the field.
                 validated_data["last_modified_by"] = request.user
-                if tombstones_key:
+                # A stale save drops `deleted` when it matches `original_flag`. Reading it here keeps an echoed
+                # `deleted: false` from restoring the key of a flag that another writer deleted.
+                deleted = validated_data.get("deleted")
+                # Deleting a flag that an experiment links renames its key, so a new flag can take the key.
+                # Experiments reference the flag by foreign key, so the rename keeps them linked.
+                if deleted is True and locked_instance.experiment_set.exists():
                     validated_data["key"] = locked_instance.tombstoned_key()
-                elif restores_key and (restored_key := self._restored_key(locked_instance)) is not None:
+                elif deleted is False and (restored_key := self._restored_key(locked_instance)) is not None:
                     validated_data["key"] = restored_key
                 # Every read and the save below use the locked row, not the instance loaded
                 # before the lock. `save()` writes every field, so applying this request to the

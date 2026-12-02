@@ -39,6 +39,7 @@ from posthog.api.cohort import (
     get_cohort_actors_for_feature_flag,
 )
 from posthog.api.services.flags_service import FlagVersionConflictError, PropertyMatchingVersionConflictError
+from posthog.api.tagged_item import replace_tags_on_object
 from posthog.api.utils import ServiceRequest
 from posthog.constants import AvailableFeature
 from posthog.models import TaggedItem, User
@@ -76,6 +77,7 @@ from products.feature_flags.backend.api.feature_flag import (
     V2_CONDITIONS_UNAVAILABLE_REASON,
     FeatureFlagSerializer,
     FeatureFlagStatusResponseSerializer,
+    FeatureFlagViewSet,
     _flag_write_source,
     parse_created_by_ids,
 )
@@ -2368,6 +2370,40 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
             set(FeatureFlagDashboards.objects.filter(feature_flag_id=flag_id).values_list("dashboard_id", flat=True)),
             expected_links,
         )
+
+    @patch("products.feature_flags.backend.api.feature_flag.report_user_action")
+    def test_stale_update_returns_tags_another_writer_saved_after_the_flag_was_read(self, mock_report_user_action):
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/feature_flags/",
+            {"name": "original name", "key": "stale-race", "tags": ["alpha"]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        flag_id = response.json()["id"]
+
+        read_flag = FeatureFlagViewSet.get_object
+
+        def read_flag_then_another_writer_saves(viewset):
+            flag = read_flag(viewset)
+            stored = FeatureFlag.objects.get(pk=flag_id)
+            replace_tags_on_object(["alpha", "gamma"], stored)
+            FeatureFlag.objects.filter(pk=flag_id).update(version=2)
+            return flag
+
+        with patch.object(FeatureFlagViewSet, "get_object", read_flag_then_another_writer_saves):
+            response = self.client.patch(
+                f"/api/projects/{self.team.id}/feature_flags/{flag_id}",
+                {
+                    "name": "User name",
+                    "tags": ["alpha"],
+                    "version": 1,
+                    "original_flag": {"name": "original name", "tags": ["alpha"]},
+                },
+                format="json",
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        self.assertEqual(set(response.json()["tags"]), {"alpha", "gamma"})
 
     @patch("products.feature_flags.backend.api.feature_flag.report_user_action")
     def test_updating_feature_flag_does_not_fail_when_version_not_in_request(self, mock_report_user_action):

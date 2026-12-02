@@ -2251,6 +2251,14 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
                 {"alpha", "gamma"},
             ),
             (
+                "original_flag_tags_hold_non_strings",
+                {"name": "Updated name"},
+                {"tags": ["alpha", "beta"], "original_tags": ["alpha", None, 1]},
+                200,
+                "Updated name",
+                {"alpha", "beta"},
+            ),
+            (
                 "user_sent_field_without_stored_value",
                 {"name": "Updated name"},
                 {"creation_context": "experiments"},
@@ -2286,6 +2294,8 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
         )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
+        user_change = dict(user_change)
+        original_tags = user_change.pop("original_tags", ["alpha"])
         response = self.client.patch(
             f"/api/projects/{self.team.id}/feature_flags/{flag_id}",
             {
@@ -2294,7 +2304,7 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
                 "original_flag": {
                     "name": "original name",
                     "key": "stale-tag",
-                    "tags": ["alpha"],
+                    "tags": original_tags,
                     "creation_context": "feature_flags",
                 },
             },

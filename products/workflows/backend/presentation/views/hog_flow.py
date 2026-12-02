@@ -162,7 +162,6 @@ from products.workflows.backend.facade.ab_tests import (
     AB_TEST_ACTION_TYPE,
     AB_TEST_DEFAULT_GOAL_WINDOW,
     ab_tests_enabled,
-    refuse_ab_test_go_live,
     refuse_empty_conversion_goal,
     validate_ab_test_flow,
     validate_ab_test_step,
@@ -2465,6 +2464,7 @@ class HogFlowActionSerializer(serializers.Serializer):
                 # Outside a request (internal re-saves) nothing new is authored, and a stored step keeps
                 # saving when the flag is dialled down.
                 unchanged=get_team is None or (stored_config is not None and stored_config == data.get("config")),
+                published=isinstance(stored_config, dict) and "experiment_id" in stored_config,
                 enabled=_ab_tests_enabled_once,
             )
             if data["config"].get("goal") is not None:
@@ -4622,7 +4622,6 @@ class HogFlowSerializer(HogFlowMinimalSerializer):
             user_save = getattr(self.context.get("view"), "action", None) in WORKFLOW_SAVE_ACTIONS
             if activating or ("actions" in data and user_save and not self.context.get("stages_draft")):
                 _refuse_unusable_email_senders(actions, team_id=get_team().id)
-                refuse_ab_test_go_live(actions)
 
         # The trigger is derived from the actions. We can trust the action level validation and pull it out
         trigger_actions = [action for action in actions if action.get("type") == "trigger"]
@@ -4785,7 +4784,7 @@ def set_workflow_enabled(*, team_id: int, user_id: int, workflow_id: uuid_mod.UU
             serializer.is_valid(raise_exception=True)
             return dict(serializer.validated_data)
 
-        save_validated_workflow(team_id=team_id, hog_flow_id=hog_flow.id, validate=_validate_locked)
+        save_validated_workflow(team_id=team_id, hog_flow_id=hog_flow.id, validate=_validate_locked, user_id=user_id)
     return str(target)
 
 

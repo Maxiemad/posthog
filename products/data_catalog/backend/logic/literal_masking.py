@@ -275,7 +275,8 @@ def _json_keys(texts: Iterable[str]) -> set[str]:
 
 
 class _StringValues(TraversingVisitor):
-    """The string constants of an expression that are values, outside any subquery. A property key is not a value."""
+    """The string and integer constants of an expression that are values, outside any subquery, as text. A property
+    key is not a value."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -284,6 +285,9 @@ class _StringValues(TraversingVisitor):
     def visit_constant(self, node: ast.Constant) -> None:
         if isinstance(node.value, str):
             self.values.append(node.value)
+        # A numeric PIN or key is a secret too, and the text of an integer is how the query and a draft spell it.
+        elif isinstance(node.value, int) and not isinstance(node.value, bool):
+            self.values.append(str(node.value))
 
     def visit_array_access(self, node: ast.ArrayAccess) -> None:
         self.visit(node.array)

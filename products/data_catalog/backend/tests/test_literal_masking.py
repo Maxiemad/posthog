@@ -74,8 +74,8 @@ class TestLiteralMasking(SimpleTestCase):
             (
                 "a_simple_case_on_a_secret_field",
                 "CASE properties.password WHEN 'hunter22' THEN 1 ELSE 0 END = 1",
-                "CASE properties.password WHEN '__masked_secret_1__' THEN __masked_secret_2__ "
-                "ELSE __masked_secret_3__ END = __masked_secret_2__",
+                "CASE properties.password WHEN '__masked_secret_2__' THEN __masked_secret_1__ "
+                "ELSE __masked_secret_3__ END = __masked_secret_1__",
             ),
             (
                 "a_nested_path_through_a_secret_field",
@@ -241,13 +241,18 @@ class TestLiteralMasking(SimpleTestCase):
 
         neutral, secret = masker.mask_queries(
             [
-                EVENTS + "event = 'signed_in' AND properties.note = 'hunter22'",
-                EVENTS + "event = 'signed_in' AND properties.password = 'hunter22'",
+                EVENTS + "event = 'signed_in' AND properties.note = 'hunter22' AND properties.code = 98765",
+                EVENTS + "event = 'signed_in' AND properties.password = 'hunter22' AND properties.token = 98765",
             ]
         )
 
-        assert neutral == EVENTS + "event = 'signed_in' AND properties.note = '__masked_secret_1__'"
-        assert secret == EVENTS + "event = '__masked_secret_2__' AND properties.password = '__masked_secret_1__'"
+        assert neutral == EVENTS + (
+            "event = 'signed_in' AND properties.note = '__masked_secret_1__' AND properties.code = __masked_secret_2__"
+        )
+        assert secret == EVENTS + (
+            "event = '__masked_secret_3__' AND properties.password = '__masked_secret_1__' "
+            "AND properties.token = __masked_secret_2__"
+        )
 
     @parameterized.expand(
         [

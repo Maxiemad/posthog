@@ -24,6 +24,7 @@ from posthog.ph_client import ph_scoped_capture
 from products.tasks.backend.facade import api as tasks_facade
 from products.tasks.backend.facade.contracts import TaskRunDTO
 
+from ...facts_cli.types import StagedFactsChange
 from .. import settings as kw_settings
 from ..facade.contracts import DocsRequest
 from ..feature_flags import open_pull_requests_author_flag_state, open_pull_requests_flag_state
@@ -41,6 +42,14 @@ from .docs_pages import (
     is_companion_path,
     is_editable_base_mode,
 )
+from .facts_guard import facts_change_artifact
+from .facts_store import (
+    FactsPushRefused,
+    changes_the_register,
+    push_staged_change,
+    read_staged_change,
+    staged_change_lines,
+)
 from .grounding import MAX_GROUNDED_LINES, GroundingResult, ground_draft
 from .launch import HEAD_BRANCH_PREFIX, replace_entry_with
 from .records import (
@@ -48,11 +57,13 @@ from .records import (
     DOCS_CONTENT_ROOT_STATE_KEY,
     DRAFT_CONTENT_STATE_KEY,
     HEAD_BRANCH_STATE_KEY,
+    PRODUCT_SLUG_STATE_KEY,
     PULL_REQUEST_FAILURE_STATE_KEY,
     PULL_REQUEST_STATE_KEY,
     REQUEST_STATE_KEY,
     ROUTED_PAGE_KEYS_STATE_KEY,
     SOURCE_CHANGE_STATE_KEY,
+    STAGED_FACTS_CHANGE_STATE_KEY,
     DraftContent,
     SourceChange,
     WriterPullRequest,
@@ -99,12 +110,15 @@ AUTHOR_FLAG_UNREADABLE = "author_flag_unreadable"
 NO_HUMAN_AUTHOR = "no_human_author"
 REVIEW_REQUEST_FAILED = "review_request_failed"
 REVIEW_REQUEST_REJECTED = "review_request_rejected"
+FACTS_ONLY = "facts_only"
+NO_DOCS_PULL_REQUEST = 0
 MAINTAINER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 DraftOutcome = Literal["refused", "logged", "opened", "failed"]
 CloseReason = Literal["merged", "closed_by_reviewer", "closed_stale"]
 MAX_LISTED_UNSUPPORTED_LINES = 50
 MAX_LISTED_LINE_CHARACTERS = 300
 MAX_LISTED_COMPANION_FLAGS = 50
+MAX_LISTED_FACT_LINES = 50
 
 
 def link_back_block(source_urls: list[str]) -> str:
@@ -132,11 +146,27 @@ class DraftFlags:
         )
 
 
-def pull_request_body(request: DocsRequest, flags: DraftFlags) -> str:
+def pull_request_body(request: DocsRequest, flags: DraftFlags, fact_lines: tuple[str, ...] = ()) -> str:
     requester = f" for {request.requested_by}" if request.requested_by else ""
     return "\n\n".join(
-        [f"The knowledge writer opened this{requester}.", *flag_sections(flags), link_back_block([request.source_url])]
+        [
+            f"The knowledge writer opened this{requester}.",
+            *flag_sections(flags),
+            *fact_sections(fact_lines),
+            link_back_block([request.source_url]),
+        ]
     )
+
+
+def fact_sections(fact_lines: tuple[str, ...]) -> list[str]:
+    if not fact_lines:
+        return []
+    listed_lines = tuple(listed_line(" ".join(line.split())) for line in fact_lines[:MAX_LISTED_FACT_LINES])
+    sections = ["Merging this also commits these fact changes:", fenced_block(listed_lines)]
+    unlisted_count = len(fact_lines) - len(listed_lines)
+    if unlisted_count:
+        sections.append(f"{unlisted_count} more fact changes are not listed.")
+    return sections
 
 
 def listed_companion_flags(flags: DraftFlags) -> tuple[str, ...]:
@@ -290,7 +320,6 @@ def github_step_failed(step: str, response: dict) -> GitHubStepFailed:
 class PublishedPullRequest:
     repository: str
     number: int
-    companion_pull_requests: tuple[tuple[str, int], ...] = ()
 
 
 def open_pull_request_for_run(
@@ -306,33 +335,130 @@ def open_pull_request_for_run(
         return None
     published = tasks_facade.read_task_state_entry(run.task_id, team_id, PULL_REQUEST_STATE_KEY)
     if isinstance(published, dict):
-        return finish_published_pull_request(
-            run, team_id, writer, pull_request_json.validate_python(published), is_final_attempt=is_final_attempt
-        )
-    product_slug = tasks_facade.read_task_state_entry(run.task_id, team_id, "knowledge_writer_product_slug")
-    if isinstance(product_slug, str) and product_slug:
-        from .facts_runner import publish_two_repo_change  # noqa: PLC0415 - cycle with pull_requests helpers
-        from .product_scope import facts_repository_from_env  # noqa: PLC0415
+        pull_request = pull_request_json.validate_python(published)
+        stage_facts_change(run, team_id, pull_request.number)
+        return finish_published_pull_request(run, team_id, writer, pull_request, is_final_attempt=is_final_attempt)
+    try:
+        staged = staged_facts_change(run, team_id)
+    except FactsPushRefused as refused:
+        refuse_publication(run.task_id, team_id, run.id, refused.reason)
+        return None
+    if staged is None:
+        return publish_change(run, team_id, writer, is_final_attempt=is_final_attempt)
+    if changes_the_register(staged) and not has_docs_change(run, team_id):
+        publish_facts_only(run, team_id, writer, is_final_attempt=is_final_attempt)
+        return None
+    published_change = publish_change(
+        run, team_id, writer, fact_lines=staged_change_lines(staged), is_final_attempt=is_final_attempt
+    )
+    if published_change is not None:
+        stage_facts_change(run, team_id, published_change.number)
+    return published_change
 
-        facts_repo = writer.facts_repository or facts_repository_from_env()
-        if facts_repo:
-            two_repo = publish_two_repo_change(
-                run,
-                team_id=team_id,
-                writer=writer,
-                facts_repository=facts_repo,
-                is_final_attempt=is_final_attempt,
-            )
-            if two_repo.stage == "published" and two_repo.docs_pull_request and two_repo.facts_pull_request:
-                return PublishedPullRequest(
-                    repository=writer.docs_repository,
-                    number=two_repo.docs_pull_request.number,
-                    companion_pull_requests=((facts_repo, two_repo.facts_pull_request.number),),
-                )
-            if two_repo.stage == "published" and two_repo.facts_pull_request:
-                return PublishedPullRequest(repository=facts_repo, number=two_repo.facts_pull_request.number)
-            return None
-    return publish_change(run, team_id, writer, is_final_attempt=is_final_attempt)
+
+def has_docs_change(run: TaskRunDTO, team_id: int) -> bool:
+    try:
+        change = read_writer_change(run, team_id)
+    except WriterChangeRefused:
+        return True
+    return change is not None and bool(change.paths)
+
+
+def staged_facts_change(run: TaskRunDTO, team_id: int) -> StagedFactsChange | None:
+    product_slug = facts_product(run.task_id, team_id)
+    artifact = facts_change_artifact(run.artifacts)
+    if product_slug is None or artifact is None:
+        return None
+    return read_staged_change(
+        read_facts_change(str(run.id), run.task_id, team_id, artifact["storage_path"]), product_slug
+    )
+
+
+def facts_product(task_id: UUID, team_id: int) -> str | None:
+    product_slug = tasks_facade.read_task_state_entry(task_id, team_id, PRODUCT_SLUG_STATE_KEY)
+    return product_slug if isinstance(product_slug, str) and product_slug else None
+
+
+def read_facts_change(task_run_id: str, task_id: UUID, team_id: int, storage_path: str) -> bytes:
+    content, _entry, error = tasks_facade.read_task_run_artifact(
+        task_run_id, task_id, team_id, storage_path=storage_path
+    )
+    if error == "read_failed":
+        raise DocsCommitFailed("knowledge writer could not read its facts change artifact")
+    if content is None:
+        raise FactsPushRefused("facts_change_artifact_missing")
+    return content
+
+
+def stage_facts_change(run: TaskRunDTO, team_id: int, pull_request_number: int) -> None:
+    artifact = facts_change_artifact(run.artifacts)
+    if artifact is None or facts_product(run.task_id, team_id) is None:
+        return
+    change = read_writer_change(run, team_id)
+    stored = {
+        "task_run_id": str(run.id),
+        "storage_path": artifact["storage_path"],
+        "pull_request_number": pull_request_number,
+        "changed_pages": sorted(change.paths) if change is not None else [],
+    }
+    tasks_facade.update_task_state_entry(
+        run.task_id, team_id, STAGED_FACTS_CHANGE_STATE_KEY, replace_entry_with(stored)
+    )
+
+
+def publish_facts_only(run: TaskRunDTO, team_id: int, writer: WriterSettings, *, is_final_attempt: bool) -> None:
+    artifact = facts_change_artifact(run.artifacts)
+    if artifact is None:
+        return
+    source = stored_source_change(tasks_facade.read_task_state_entry(run.task_id, team_id, SOURCE_CHANGE_STATE_KEY))
+    hold = publication_hold(team_id, source.author_login, is_final_attempt=is_final_attempt)
+    if hold is not None:
+        record_pull_request_failure(run.task_id, team_id, hold)
+        return
+    try:
+        push_facts_change(
+            run.task_id,
+            team_id,
+            writer,
+            task_run_id=str(run.id),
+            storage_path=artifact["storage_path"],
+            pull_request_number=NO_DOCS_PULL_REQUEST,
+            changed_pages=frozenset(),
+        )
+    except FactsPushRefused as refused:
+        refuse_publication(run.task_id, team_id, run.id, refused.reason)
+        return
+    logger.info("knowledge_writer_facts_pushed", task_id=str(run.task_id), team_id=team_id)
+    tasks_facade.update_task_state_entry(
+        run.task_id, team_id, PULL_REQUEST_FAILURE_STATE_KEY, replace_entry_with(FACTS_ONLY)
+    )
+
+
+def push_facts_change(
+    task_id: UUID,
+    team_id: int,
+    writer: WriterSettings,
+    *,
+    task_run_id: str,
+    storage_path: str,
+    pull_request_number: int,
+    changed_pages: frozenset[str],
+) -> None:
+    product_slug = facts_product(task_id, team_id)
+    if product_slug is None or not writer.facts_repository:
+        raise FactsPushRefused("no_facts_product")
+    github = docs_github(team_id, writer.facts_repository.split("/", 1)[0], priority=Priority.CRITICAL)
+    if github is None:
+        raise WriterPullRequestFailed("knowledge writer has no GitHub integration for its facts repository")
+    push_staged_change(
+        github,
+        writer,
+        product_slug,
+        read_facts_change(task_run_id, task_id, team_id, storage_path),
+        stored_source_change(tasks_facade.read_task_state_entry(task_id, team_id, SOURCE_CHANGE_STATE_KEY)),
+        pull_request_number=pull_request_number,
+        changed_pages=changed_pages,
+    )
 
 
 def log_skipped_publication(task_run_id: UUID, team_id: int, reason: str) -> None:
@@ -445,7 +571,12 @@ def request_review_and_capture_opened(
 
 
 def publish_change(
-    run: TaskRunDTO, team_id: int, writer: WriterSettings, *, is_final_attempt: bool
+    run: TaskRunDTO,
+    team_id: int,
+    writer: WriterSettings,
+    *,
+    is_final_attempt: bool,
+    fact_lines: tuple[str, ...] = (),
 ) -> PublishedPullRequest | None:
     task_id, task_run_id = run.task_id, run.id
     request = stored_request(tasks_facade.read_task_state_entry(task_id, team_id, REQUEST_STATE_KEY))
@@ -501,21 +632,10 @@ def publish_change(
     )
     draft = replace(draft, flags=flags)
     store_draft_content(draft)
-    is_opening_pull_requests = open_pull_requests_flag_state(Team.objects.get(id=team_id))
-    if is_opening_pull_requests is None:
-        raise WriterPullRequestFailed("knowledge writer could not read the open pull requests flag")
-    if not is_opening_pull_requests:
+    hold = publication_hold(team_id, source_change.author_login, is_final_attempt=is_final_attempt)
+    if hold is not None:
         capture_draft(draft, outcome="logged")
-        record_pull_request_failure(task_id, team_id, OPEN_PULL_REQUESTS_OFF)
-        return None
-    is_author_opted_in = author_opt_in_state(source_change.author_login)
-    if is_author_opted_in is None and not is_final_attempt:
-        raise WriterPullRequestFailed("knowledge writer could not read the open pull requests authors flag")
-    if not is_author_opted_in:
-        capture_draft(draft, outcome="logged")
-        record_pull_request_failure(
-            task_id, team_id, AUTHOR_NOT_OPTED_IN if is_author_opted_in is False else AUTHOR_FLAG_UNREADABLE
-        )
+        record_pull_request_failure(task_id, team_id, hold)
         return None
     if github_app_login() is None:
         fail_draft(draft, "no_github_app_slug")
@@ -530,7 +650,7 @@ def publish_change(
     if not publish_ref(github, writer.docs_repository, head_branch, commit):
         refuse_draft(draft, "branch_moved")
         return None
-    pull_request = open_pull_request(github, writer.docs_repository, request, head_branch, flags)
+    pull_request = open_pull_request(github, writer.docs_repository, request, head_branch, flags, fact_lines)
     if isinstance(pull_request, GitHubStepFailed):
         raise reported_step_failure(pull_request, team_id, task_run_id)
     store_pull_request(task_id, team_id, replace(pull_request, is_review_pending=True))
@@ -544,6 +664,20 @@ def publish_change(
         pull_request_number=pull_request.number,
     )
     return PublishedPullRequest(repository=writer.docs_repository, number=pull_request.number)
+
+
+def publication_hold(team_id: int, author_login: str | None, *, is_final_attempt: bool) -> str | None:
+    is_opening_pull_requests = open_pull_requests_flag_state(Team.objects.get(id=team_id))
+    if is_opening_pull_requests is None:
+        raise WriterPullRequestFailed("knowledge writer could not read the open pull requests flag")
+    if not is_opening_pull_requests:
+        return OPEN_PULL_REQUESTS_OFF
+    is_author_opted_in = author_opt_in_state(author_login)
+    if is_author_opted_in is None and not is_final_attempt:
+        raise WriterPullRequestFailed("knowledge writer could not read the open pull requests authors flag")
+    if is_author_opted_in:
+        return None
+    return AUTHOR_NOT_OPTED_IN if is_author_opted_in is False else AUTHOR_FLAG_UNREADABLE
 
 
 def author_opt_in_state(author_login: str | None) -> bool | None:
@@ -823,12 +957,17 @@ def record_pull_request_failure(task_id: UUID, team_id: int, reason: str) -> Non
 
 
 def open_pull_request(
-    github: GitHubIntegration, docs_repository: str, request: DocsRequest, head_branch: str, flags: DraftFlags
+    github: GitHubIntegration,
+    docs_repository: str,
+    request: DocsRequest,
+    head_branch: str,
+    flags: DraftFlags,
+    fact_lines: tuple[str, ...] = (),
 ) -> WriterPullRequest | GitHubStepFailed:
     created = github.create_pull_request(
         docs_repository.split("/", 1)[1],
         title=f"docs: update for {request.source_url}"[:255],
-        body=pull_request_body(request, flags),
+        body=pull_request_body(request, flags, fact_lines),
         head_branch=head_branch,
         draft=not flags.is_ready_for_review,
     )
@@ -867,34 +1006,53 @@ def settle_pull_request(team_id: int, repository: str, pull_request_number: int,
         return False
     close_reason = pull_request_close_reason(github, repository, closed)
     capture_outcome(team_id, repository, closed, close_reason=close_reason, approval_times=approval_times)
-    settle_derived_register_if_staged(
-        team_id,
-        repository,
-        pull_request_number,
-        merged=close_reason == "merged",
-    )
+    if close_reason != "merged" or is_on_default_branch(closed):
+        settle_staged_facts_change(team_id, repository, pull_request_number, merged=close_reason == "merged")
     if close_reason != "merged":
         delete_writer_branch(github, team_id, repository, closed)
     return True
 
 
-def settle_derived_register_if_staged(
-    team_id: int,
-    repository: str,
-    pull_request_number: int,
-    *,
-    merged: bool,
-) -> None:
-    writer = kw_settings.writer_settings()
-    if writer is None or writer.team_id != team_id or not writer.facts_repository:
+def is_on_default_branch(merged: dict) -> bool:
+    base = merged.get("base") or {}
+    return bool(base.get("ref")) and base["ref"] == (base.get("repo") or {}).get("default_branch")
+
+
+def settle_staged_facts_change(team_id: int, repository: str, pull_request_number: int, *, merged: bool) -> None:
+    writer = kw_settings.configured_writer()
+    if writer is None or writer.team_id != team_id or repository.lower() != writer.docs_repository.lower():
         return
-    logger.info(
-        "knowledge_writer_derived_pr_settled",
+    staged_task_ids = tasks_facade.owner_origin_task_ids_with_state_entry(
         team_id=team_id,
-        repository=repository,
-        pull_request_number=pull_request_number,
-        merged=merged,
+        created_by_id=writer.user_id,
+        origin_product=tasks_facade.TaskOriginProduct.KNOWLEDGE_WRITER,
+        key=STAGED_FACTS_CHANGE_STATE_KEY,
     )
+    for task_id in staged_task_ids:
+        staged = tasks_facade.read_task_state_entry(task_id, team_id, STAGED_FACTS_CHANGE_STATE_KEY)
+        if not isinstance(staged, dict) or staged["pull_request_number"] != pull_request_number:
+            continue
+        if merged:
+            push_merged_facts_change(task_id, team_id, writer, staged)
+        tasks_facade.update_task_state_entry(task_id, team_id, STAGED_FACTS_CHANGE_STATE_KEY, replace_entry_with(None))
+
+
+def push_merged_facts_change(task_id: UUID, team_id: int, writer: WriterSettings, staged: dict) -> None:
+    try:
+        push_facts_change(
+            task_id,
+            team_id,
+            writer,
+            task_run_id=staged["task_run_id"],
+            storage_path=staged["storage_path"],
+            pull_request_number=staged["pull_request_number"],
+            changed_pages=frozenset(staged["changed_pages"]),
+        )
+    except FactsPushRefused as refused:
+        logger.warning(
+            "knowledge_writer_facts_push_refused", task_id=str(task_id), team_id=team_id, reason=refused.reason
+        )
+        capture_exception(refused, {"team_id": team_id, "task_id": str(task_id), "reason": refused.reason})
 
 
 def read_github_json(github: GitHubIntegration, path: str, *, endpoint: str, params: dict | None = None) -> object:

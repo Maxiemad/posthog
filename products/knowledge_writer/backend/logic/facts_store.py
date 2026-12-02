@@ -1,10 +1,15 @@
-"""Reads the Knowledge Ledger register on the facts branch."""
+"""Reads and updates the Knowledge Ledger register on the facts branch."""
 
 import re
+import json
 import tempfile
-from collections.abc import Callable, Iterator, Mapping
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import yaml
 import structlog
@@ -13,9 +18,40 @@ from posthog.dataclasses import frozen
 from posthog.models.integration import GitHubIntegration
 from posthog.models.team import Team
 
-from ...facts_cli.models import FactsRegister, load_register
+from ...facts_cli.models import (
+    FactsRegister,
+    dump_staged_change,
+    load_register,
+    load_staged_change,
+    mint_claim_id,
+    mint_fact_code,
+    retire_fact_code,
+    save_register,
+)
+from ...facts_cli.types import (
+    CallerRole,
+    Claim,
+    ClaimState,
+    Fact,
+    FactsError,
+    FactState,
+    FactsWorkspace,
+    Pin,
+    StagedClaimBinding,
+    StagedFactEdit,
+    StagedFactProposal,
+    StagedFactsChange,
+)
 from ...merge_check.sources import GitHubReader, LandedChange, read_diff_by_path, read_github
 from ..settings import WriterSettings
+from .facts_guard import (
+    FACTS_CHANGE_ARTIFACT_NAME,
+    FactsChangeRefused,
+    guard_register_texts,
+    parse_facts_change,
+    strict_yaml_load,
+)
+from .facts_runner import settle_derived_pull_request_in_python
 from .product_scope import (
     RegisteredProduct,
     is_derived_knowledge_enabled,
@@ -23,17 +59,28 @@ from .product_scope import (
     parse_registered_product,
 )
 from .records import SourceChange
-from .server_commit import base_tree
+from .server_commit import advance_ref, base_tree, build_commit
+from .writer_change import WriterChange
 
 logger = structlog.get_logger(__name__)
 
 FACTS_ROOT = "facts"
 PRODUCT_FILE_PATTERN = re.compile(r"^facts/products/([^/]+)\.yml$")
 UNREAD_PULL_REQUEST_NUMBER = 0
+STAGED_CHANGE_VERSION = 1
+SHARD_SURFACE_PATTERN = re.compile(r"[a-z0-9]+")
+UNSETTLED_CLAIM_STATES = frozenset({ClaimState.CONTRADICTED, ClaimState.STALE})
+UNPARSEABLE = (FactsError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
 
 
 class FactsUnavailable(Exception):
     pass
+
+
+class FactsPushRefused(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 @frozen
@@ -186,3 +233,397 @@ def require_readable(register: FactsRegister, product: RegisteredProduct) -> Non
         raise FactsUnavailable("the register holds no claims")
     if not register.facts or not all(fact.summary and fact.pins for fact in register.facts.values()):
         raise FactsUnavailable("the register holds facts without a summary and a pin")
+
+
+@contextmanager
+def refused_when_unparseable(reason: str) -> Iterator[None]:
+    try:
+        yield
+    except FactsChangeRefused as refused:
+        raise FactsPushRefused(refused.reason) from refused
+    except UNPARSEABLE as unparseable:
+        raise FactsPushRefused(reason) from unparseable
+
+
+def read_staged_change(raw_staged: bytes, product_slug: str) -> StagedFactsChange:
+    with refused_when_unparseable("staged_change_unreadable"), tempfile.TemporaryDirectory() as folder:
+        manifest = parse_facts_change(raw_staged)
+        staged_path = Path(folder) / FACTS_CHANGE_ARTIFACT_NAME
+        staged_path.write_bytes(raw_staged)
+        staged = load_staged_change(staged_path)
+    if manifest.product != product_slug:
+        raise FactsPushRefused("product_mismatch")
+    if staged.version != STAGED_CHANGE_VERSION:
+        raise FactsPushRefused("unknown_staged_change_version")
+    return staged
+
+
+def changes_the_register(staged: StagedFactsChange) -> bool:
+    return bool(staged.proposed or staged.updating or staged.retired or staged.bindings)
+
+
+def staged_change_lines(staged: StagedFactsChange) -> tuple[str, ...]:
+    return (
+        *(f"New fact: {fact.summary}" for fact in staged.proposed),
+        *(f"{fact.code}: {fact.summary}" for fact in staged.updating),
+        *(f"{fact.code} (retired): {fact.reason}" for fact in staged.retired),
+        *(f"{claim.page} line {claim.line}: claim tied to {len(claim.codes)} facts" for claim in staged.bindings),
+    )
+
+
+def push_staged_change(
+    github: GitHubIntegration,
+    writer: WriterSettings,
+    product_slug: str,
+    raw_staged: bytes,
+    source: SourceChange,
+    *,
+    pull_request_number: int,
+    changed_pages: frozenset[str],
+) -> None:
+    if source.repository is None or source.commit_sha is None:
+        raise FactsPushRefused("no_source_change")
+    facts_repository, facts_branch = facts_location(writer)
+    head_sha = facts_branch_head(github, facts_repository, facts_branch)
+    tree_paths = facts_tree_paths(github, facts_repository, head_sha)
+    base_texts = register_texts(github, facts_repository, head_sha, tree_paths, product_slug)
+    with register_checkout(base_texts) as facts_dir:
+        with refused_when_unparseable("register_unreadable"):
+            register = load_register(facts_dir, product_slug)
+            require_shard_surfaces(fact.surface for fact in register.facts.values())
+            save_register(facts_dir, register)
+            normalized_texts = checkout_texts(facts_dir)
+            require_lossless(base_texts, normalized_texts)
+            staged = pinned_to_source(read_staged_change(raw_staged, product_slug), source)
+            staged = minted_on_head(staged, register)
+            require_appliable(staged, register)
+            staged = settled_on_pages(staged, register, changed_pages)
+        require_quoted_pins(github, staged, register, source.repository)
+        with refused_when_unparseable("staged_change_not_appliable"):
+            apply_staged_change(facts_dir, staged, pull_request_number)
+            head_texts = checkout_texts(facts_dir)
+            guard_register_texts(
+                product_slug,
+                register.prefix,
+                base_texts=normalized_texts,
+                head_texts=product_texts(head_texts, product_slug),
+            )
+    change = WriterChange(
+        written={path: text.encode("utf-8") for path, text in head_texts.items() if text != base_texts.get(path)},
+        deleted=frozenset(base_texts) - frozenset(head_texts),
+        patches={},
+    )
+    if not change.paths:
+        return
+    commit = build_commit(
+        github, facts_repository, change, head_sha, message=f"facts({product_slug}): update for {source.commit_sha}"
+    )
+    advance_ref(github, facts_repository, facts_branch, commit)
+
+
+def product_texts(texts: Mapping[str, str], product_slug: str) -> dict[str, str]:
+    return {path: text for path, text in texts.items() if path.startswith(f"{FACTS_ROOT}/{product_slug}/")}
+
+
+def require_shard_surfaces(surfaces: Iterable[str]) -> None:
+    if not all(SHARD_SURFACE_PATTERN.fullmatch(surface.lower()) for surface in surfaces):
+        raise FactsPushRefused("invalid_surface")
+
+
+def checkout_texts(facts_dir: Path) -> dict[str, str]:
+    return {
+        path.relative_to(facts_dir.parent).as_posix(): path.read_bytes().decode("utf-8")
+        for path in facts_dir.rglob("*")
+        if path.is_file()
+    }
+
+
+def require_lossless(base_texts: Mapping[str, str], saved_texts: Mapping[str, str]) -> None:
+    if not is_kept(register_document(base_texts), register_document(saved_texts)):
+        raise FactsPushRefused("register_not_lossless")
+
+
+def register_document(texts: Mapping[str, str]) -> dict[str, object]:
+    document: dict[str, object] = {}
+    fact_rows: list[dict] = []
+    for path, text in texts.items():
+        if path.endswith(".jsonl"):
+            fact_rows.extend(strict_json_load(line) for line in text.splitlines() if line.strip())
+            continue
+        document[path] = keyed_document(strict_json_load(text) if path.endswith(".json") else strict_yaml_load(text))
+    return {**document, "facts": keyed_rows(fact_rows, "code")}
+
+
+def strict_json_load(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=uniquely_keyed)
+
+
+def uniquely_keyed(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    by_key = dict(pairs)
+    if len(by_key) != len(pairs):
+        raise FactsPushRefused("register_not_lossless")
+    return by_key
+
+
+def keyed_document(parsed: object) -> object:
+    if not isinstance(parsed, dict):
+        return parsed
+    return {
+        key: sorted(value, key=str)
+        if key in ("codes", "leafCodes") and isinstance(value, list)
+        else keyed_pieces(value)
+        for key, value in parsed.items()
+    }
+
+
+def keyed_pieces(value: object) -> object:
+    if not isinstance(value, dict):
+        return value
+    if isinstance(value.get("pieces"), list):
+        return {**value, "pieces": keyed_rows(value["pieces"], "claimId")}
+    return {key: keyed_pieces(nested) for key, nested in value.items()}
+
+
+def keyed_rows(rows: list, key: str) -> dict[str, object]:
+    rows_by_key: dict[str, object] = {str(row[key]): row for row in rows if isinstance(row, dict) and row.get(key)}
+    if len(rows_by_key) != len(rows):
+        raise FactsPushRefused("register_not_lossless")
+    return rows_by_key
+
+
+def is_kept(base: object, saved: object) -> bool:
+    if not base:
+        return True
+    if isinstance(base, dict):
+        return isinstance(saved, dict) and all(is_kept(value, saved.get(key)) for key, value in base.items())
+    if isinstance(base, list):
+        return (
+            isinstance(saved, list)
+            and len(base) == len(saved)
+            and all(is_kept(value, kept) for value, kept in zip(base, saved, strict=True))
+        )
+    return base == saved
+
+
+def pinned_to_source(staged: StagedFactsChange, source: SourceChange) -> StagedFactsChange:
+    return replace(
+        staged,
+        source_repository=source.repository,
+        source_commit_sha=source.commit_sha,
+        proposed=tuple(replace(fact, pins=source_pins(fact.pins, source)) for fact in staged.proposed),
+        updating=tuple(replace(fact, pins=source_pins(fact.pins, source)) for fact in staged.updating),
+    )
+
+
+def source_pins(pins: tuple[Pin, ...], source: SourceChange) -> tuple[Pin, ...]:
+    if source.repository is None or source.commit_sha is None:
+        return pins
+    commit_sha, repository = source.commit_sha, source.repository
+    return tuple(
+        replace(pin, commit=commit_sha) if pin_repository(pin.repo, repository) == repository.lower() else pin
+        for pin in pins
+    )
+
+
+def pin_repository(pin_repo: str, source_repository: str) -> str:
+    owner = source_repository.split("/", 1)[0]
+    return (pin_repo if "/" in pin_repo else f"{owner}/{pin_repo}").lower()
+
+
+def minted_on_head(staged: StagedFactsChange, register: FactsRegister) -> StagedFactsChange:
+    require_shard_surfaces(proposal.surface for proposal in staged.proposed)
+    require_unique(proposal.code for proposal in staged.proposed)
+    require_unique(binding.claim_id for binding in staged.bindings)
+    proposed_codes = {proposal.code for proposal in staged.proposed}
+    retired_codes = {retirement.code for retirement in staged.retired}
+    head = replace(register, facts=dict(register.facts), claims=dict(register.claims))
+    proposals = {
+        proposal.code: minted_proposal(proposal, head)
+        for proposal in staged.proposed
+        if proposal.code not in retired_codes
+    }
+
+    def head_codes(codes: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(proposals[code].code if code in proposals else code for code in codes)
+
+    return replace(
+        staged,
+        proposed=tuple(proposals.values()),
+        retired=tuple(
+            replace(
+                retirement, replaced_by=head_codes((retirement.replaced_by,))[0] if retirement.replaced_by else None
+            )
+            for retirement in staged.retired
+            if retirement.code not in proposed_codes
+        ),
+        bindings=tuple(
+            minted_binding(replace(binding, codes=head_codes(binding.codes)), head) for binding in staged.bindings
+        ),
+    )
+
+
+def require_unique(identifiers: Iterable[str]) -> None:
+    listed = list(identifiers)
+    if len(set(listed)) != len(listed):
+        raise FactsPushRefused("duplicate_identifier")
+
+
+def minted_proposal(proposal: StagedFactProposal, head: FactsRegister) -> StagedFactProposal:
+    pushed_codes = (code for code, fact in head.facts.items() if holds_proposal(fact, proposal))
+    code = next(pushed_codes, None) or mint_fact_code(head, proposal.surface)
+    head.facts[code] = Fact(
+        code=code,
+        state=FactState.FRESH,
+        surface=proposal.surface,
+        summary=proposal.summary,
+        pins=proposal.pins,
+        flag=proposal.flag,
+    )
+    return replace(proposal, code=code)
+
+
+def holds_proposal(fact: Fact, proposal: StagedFactProposal) -> bool:
+    return (fact.surface, fact.summary, fact.pins, fact.flag) == (
+        proposal.surface,
+        proposal.summary,
+        proposal.pins,
+        proposal.flag,
+    )
+
+
+def minted_binding(binding: StagedClaimBinding, head: FactsRegister) -> StagedClaimBinding:
+    if binding.existed_before_run:
+        return binding
+    pushed_ids = (claim.claim_id for claim in head.claims.values() if holds_binding(claim, binding))
+    claim_id = next(pushed_ids, None) or mint_claim_id(head)
+    head.claims[claim_id] = Claim(
+        claim_id=claim_id,
+        page=binding.page,
+        line=binding.line,
+        state=ClaimState.FRESH,
+        text=binding.text,
+        codes=binding.codes,
+    )
+    return replace(binding, claim_id=claim_id)
+
+
+def holds_binding(claim: Claim, binding: StagedClaimBinding) -> bool:
+    return (claim.page, claim.line, claim.text, claim.codes) == (
+        binding.page,
+        binding.line,
+        binding.text,
+        binding.codes,
+    )
+
+
+def settled_on_pages(
+    staged: StagedFactsChange, register: FactsRegister, changed_pages: frozenset[str]
+) -> StagedFactsChange:
+    return replace(
+        staged,
+        updating=tuple(
+            replace(fact, affected_claims=claims_on_pages(fact.affected_claims, register, changed_pages))
+            for fact in staged.updating
+        ),
+        bindings=tuple(
+            binding
+            for binding in staged.bindings
+            if binding.page in changed_pages or not is_unsettled_claim(binding.claim_id, register)
+        ),
+        contradicted_claims=claims_on_pages(staged.contradicted_claims, register, changed_pages),
+    )
+
+
+def is_unsettled_claim(claim_id: str, register: FactsRegister) -> bool:
+    return claim_id in register.claims and register.claims[claim_id].state in UNSETTLED_CLAIM_STATES
+
+
+def claims_on_pages(
+    claim_ids: Iterable[str], register: FactsRegister, changed_pages: frozenset[str]
+) -> tuple[str, ...]:
+    return tuple(
+        claim_id
+        for claim_id in claim_ids
+        if claim_id in register.claims and register.claims[claim_id].page in changed_pages
+    )
+
+
+def require_appliable(staged: StagedFactsChange, register: FactsRegister) -> None:
+    for edit in staged.updating:
+        current = register.facts.get(edit.code)
+        if current is None:
+            raise FactsPushRefused("updated_code_not_live")
+        if (current.summary, current.pins) not in ((edit.prev_summary, edit.prev_pins), (edit.summary, edit.pins)):
+            raise FactsPushRefused("updated_fact_moved")
+    for retirement in staged.retired:
+        if retirement.code not in register.facts and retirement.code not in register.retired:
+            raise FactsPushRefused("retired_code_unknown")
+    for binding in staged.bindings:
+        if binding.existed_before_run:
+            require_unmoved_claim(binding, register.claims.get(binding.claim_id))
+
+
+def require_unmoved_claim(binding: StagedClaimBinding, claim: Claim | None) -> None:
+    if claim is None or claim.page != binding.page or claim.codes not in (binding.prev_codes, binding.codes):
+        raise FactsPushRefused("bound_claim_moved")
+
+
+def require_quoted_pins(
+    github: GitHubIntegration, staged: StagedFactsChange, register: FactsRegister, source_repository: str
+) -> None:
+    changed_facts: tuple[StagedFactProposal | StagedFactEdit, ...] = (*staged.proposed, *staged.updating)
+    if not all(fact.summary.strip() and fact.pins for fact in changed_facts):
+        raise FactsPushRefused("fact_without_a_pin")
+    known_commits = register_commits(register, source_repository)
+    known_commits[source_repository.lower()].add(str(staged.source_commit_sha))
+    pins_by_tree: defaultdict[tuple[str, str], list[Pin]] = defaultdict(list)
+    for fact in changed_facts:
+        for pin in fact.pins:
+            repository = pin_repository(pin.repo, source_repository)
+            if pin.commit not in known_commits[repository]:
+                raise FactsPushRefused("pin_commit_unknown")
+            pins_by_tree[(repository, pin.commit)].append(pin)
+    for (repository, commit_sha), pins in pins_by_tree.items():
+        texts = base_tree(github, repository, commit_sha, frozenset(pin.path for pin in pins)).texts
+        if not all(pin.quote.strip() and pin.quote in (texts.get(pin.path) or "") for pin in pins):
+            raise FactsPushRefused("quote_not_in_pinned_file")
+
+
+def register_commits(register: FactsRegister, source_repository: str) -> defaultdict[str, set[str]]:
+    commits: defaultdict[str, set[str]] = defaultdict(set)
+    for repo, commit_sha in register.repos.items():
+        commits[pin_repository(repo, source_repository)].add(commit_sha)
+    for fact in register.facts.values():
+        for pin in fact.pins:
+            commits[pin_repository(pin.repo, source_repository)].add(pin.commit)
+    return commits
+
+
+def apply_staged_change(facts_dir: Path, staged: StagedFactsChange, pull_request_number: int) -> None:
+    staged_path = facts_dir.parent / FACTS_CHANGE_ARTIFACT_NAME
+    dump_staged_change(replace(staged, retired=()), staged_path)
+    settle_derived_pull_request_in_python(
+        workspace=FactsWorkspace(facts_dir=facts_dir, docs_dir=facts_dir, source_dirs={}, role=CallerRole.SERVER),
+        product=staged.product,
+        run_id=staged.run_id,
+        pr_number=pull_request_number,
+        merged=True,
+        staged_path=staged_path,
+    )
+    retire_staged_facts(facts_dir, staged)
+
+
+def retire_staged_facts(facts_dir: Path, staged: StagedFactsChange) -> None:
+    register = load_register(facts_dir, staged.product)
+    for retirement in staged.retired:
+        if retirement.code not in register.facts:
+            continue
+        retire_fact_code(
+            register,
+            retirement.code,
+            reason=retirement.reason,
+            retired_at=datetime.now(UTC).date().isoformat(),
+            replaced_by=retirement.replaced_by,
+            run_id=staged.run_id,
+        )
+    save_register(facts_dir, register)

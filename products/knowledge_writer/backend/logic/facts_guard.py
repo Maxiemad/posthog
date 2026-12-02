@@ -133,7 +133,7 @@ _UniqueKeySafeLoader.add_constructor(
 )
 
 
-def _strict_yaml_load(text: str) -> object:
+def strict_yaml_load(text: str) -> object:
     try:
         return yaml.load(text, Loader=_UniqueKeySafeLoader)  # noqa: S506 - SafeLoader subclass
     except yaml.YAMLError as err:
@@ -280,7 +280,7 @@ def _is_absent_or_dir(entry: BaseEntry | None) -> bool:
 
 
 def _validate_repos_yml(text: str) -> None:
-    parsed = _strict_yaml_load(text)
+    parsed = strict_yaml_load(text)
     if not isinstance(parsed, dict):
         raise FactsChangeRefused("invalid_facts_schema")
     for k, v in parsed.items():
@@ -303,7 +303,7 @@ def _validate_file_schemas(expected_product: str, head_by_path: dict[str, str]) 
         if path == "facts/repos.yml":
             _validate_repos_yml(text)
         elif path == codes_rel or (path.startswith(outline_prefix) and path.endswith(".yml")):
-            parsed = _strict_yaml_load(text)
+            parsed = strict_yaml_load(text)
             if not isinstance(parsed, dict):
                 raise FactsChangeRefused("invalid_facts_schema")
         elif path == docsmap_rel:
@@ -381,9 +381,9 @@ def _guard_codes_invariants(
     head_codes_text: str | None,
     product_prefix: str,
 ) -> set[str]:
-    base_obj = _strict_yaml_load(base_codes_text) if base_codes_text else None
+    base_obj = strict_yaml_load(base_codes_text) if base_codes_text else None
     head_src = head_codes_text if head_codes_text is not None else base_codes_text
-    head_obj = _strict_yaml_load(head_src) if head_src else None
+    head_obj = strict_yaml_load(head_src) if head_src else None
     if not isinstance(head_obj, dict):
         return set()
 
@@ -453,7 +453,7 @@ def _collect_valid_outline_refs(
         raw_text = head_by_path.get(path, tree_texts.get(path))
         if not raw_text:
             continue
-        ch_doc = _strict_yaml_load(raw_text)
+        ch_doc = strict_yaml_load(raw_text)
         sections = ch_doc.get("sections") if isinstance(ch_doc, dict) else None
         if not isinstance(sections, list):
             continue
@@ -552,18 +552,25 @@ def guard_facts_change(
         except PatchMismatch as mismatch:
             raise FactsChangeRefused("facts_patch_mismatch") from mismatch
 
-    _validate_file_schemas(expected_product, head_by_path)
-
-    codes_rel = f"facts/data/{expected_product}.codes.yml"
-    head_live = _guard_codes_invariants(
-        tree.texts.get(codes_rel),
-        head_by_path.get(codes_rel),
-        product_prefix,
+    guard_register_texts(
+        expected_product, product_prefix, base_texts=tree.texts, head_texts=head_by_path, seam_codes=seam_codes
     )
-
-    docsmap_rel = f"facts/data/{expected_product}.docsmap.json"
-    docsmap_effective = head_by_path.get(docsmap_rel, tree.texts.get(docsmap_rel))
-    valid_refs = head_live | _collect_valid_outline_refs(expected_product, tree.texts, head_by_path, head_live)
-    _guard_referential_integrity(docsmap_effective, valid_refs, seam_codes)
-
     return changed_files
+
+
+def guard_register_texts(
+    product: str,
+    product_prefix: str,
+    *,
+    base_texts: Mapping[str, str | None],
+    head_texts: dict[str, str],
+    seam_codes: frozenset[str] = frozenset(),
+) -> None:
+    _validate_file_schemas(product, head_texts)
+
+    codes_path = f"facts/data/{product}.codes.yml"
+    head_live = _guard_codes_invariants(base_texts.get(codes_path), head_texts.get(codes_path), product_prefix)
+
+    docsmap_path = f"facts/data/{product}.docsmap.json"
+    valid_refs = head_live | _collect_valid_outline_refs(product, base_texts, head_texts, head_live)
+    _guard_referential_integrity(head_texts.get(docsmap_path, base_texts.get(docsmap_path)), valid_refs, seam_codes)

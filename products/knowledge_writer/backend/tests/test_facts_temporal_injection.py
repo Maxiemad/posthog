@@ -10,15 +10,21 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 from unittest.mock import MagicMock, patch
 
 import yaml
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import UnsandboxedWorkflowRunner, Worker
 
 from posthog.models.integration import GitHubIntegration
 
+from products.knowledge_writer.backend.facade.contracts import DocsRequest
+from products.knowledge_writer.backend.facade.enums import DocsChangeKind, DocsRequestSource
 from products.knowledge_writer.backend.logic.facts_guard import (
+    FACTS_CHANGE_ARTIFACT_NAME,
     FactsChangeRefused,
     guard_facts_change,
     parse_facts_change,
@@ -30,6 +36,7 @@ from products.knowledge_writer.backend.logic.facts_runner import (
     run_independent_facts_judge,
     settle_derived_pull_request_in_python,
 )
+from products.knowledge_writer.backend.logic.grounding import GroundingResult
 from products.knowledge_writer.backend.logic.product_scope import (
     DERIVED_KNOWLEDGE_FLAG,
     facts_branch_from_env,
@@ -37,8 +44,29 @@ from products.knowledge_writer.backend.logic.product_scope import (
     match_registered_product,
     parse_registered_product,
 )
+from products.knowledge_writer.backend.logic.records import (
+    BASE_SHA_STATE_KEY,
+    HEAD_BRANCH_STATE_KEY,
+    PULL_REQUEST_FAILURE_STATE_KEY,
+    PULL_REQUEST_STATE_KEY,
+    REQUEST_STATE_KEY,
+    SOURCE_CHANGE_STATE_KEY,
+    STAGED_FACTS_CHANGE_STATE_KEY,
+    SourceChange,
+    request_json,
+    source_change_json,
+)
 from products.knowledge_writer.backend.logic.server_commit import REGULAR_FILE_MODE, BaseEntry, BaseTree, tree_entries
-from products.knowledge_writer.backend.logic.writer_change import WriterChange
+from products.knowledge_writer.backend.logic.writer_change import WRITER_CHANGE_ARTIFACT_NAME, WriterChange
+from products.knowledge_writer.backend.settings import WriterSettings
+from products.knowledge_writer.backend.temporal.publish_workflow import (
+    PublishInputs,
+    PublishWorkflow,
+    publish_docs_pull_request_activity,
+    settle_publication_activity,
+    start_held_requests_activity,
+)
+from products.knowledge_writer.backend.temporal.pull_request_workflow import PullRequestInputs
 from products.knowledge_writer.facts_cli.tests.conftest import given_workspace, make_fact_row, make_piece
 from products.knowledge_writer.facts_cli.types import (
     CallerRole,
@@ -48,6 +76,8 @@ from products.knowledge_writer.facts_cli.types import (
     SettleOutcome,
     VerdictKind,
 )
+from products.tasks.backend.facade import api as tasks_facade
+from products.tasks.backend.facade.contracts import TaskRunDTO
 
 BASE_REPOS_YAML = yaml.safe_dump(
     {"app": {"repo": "acme/app", "commit": "b" * 40}, "docs": {"repo": "acme/docs", "commit": "d" * 40}},
@@ -525,3 +555,206 @@ def test_tree_entries_uploads_blobs_over_1_mib_before_tree_creation() -> None:
     assert entries["facts/data/sample-product.docsmap.json"]["sha"] == "blob123"
     assert "content" not in entries["facts/data/sample-product.docsmap.json"]
     assert entries["facts/outline/sample-product/tool.yml"]["content"] == "prefix: PROD\n"
+
+
+async def test_publish_opens_one_docs_pull_request_and_stages_the_facts_change() -> None:
+    task_id = UUID("019384a0-0000-7000-8000-000000000010")
+    run_id = UUID("019384a1-0000-7000-8000-000000000011")
+    team_id = 2
+
+    req = DocsRequest(
+        source=DocsRequestSource.REPO_MERGE,
+        dedupe_id="knowledge_writer:repo_merge:PostHog.posthog#144820",
+        source_url="https://github.com/PostHog/posthog/pull/144820",
+        change_kind=DocsChangeKind.UPDATE,
+        evidence="Raised batch limit to 12 MB.",
+        suggested_page_urls=("https://posthog.com/docs/sample-product/overview",),
+        trigger_instructions="",
+        source_repository="PostHog/posthog",
+        source_commit_sha="3" * 40,
+        source_author_login="octocat",
+    )
+
+    files: list[dict] = []
+    _append_valid_api_update(files)
+    manifest = json.loads(_make_manifest_bytes(branch_outcome="facts_and_docs", files=files))
+    manifest["staged"] = {
+        "updating": [{"code": "PROD-API-F-0042", "summary": "Caps batch payload size at 12 MB.", "pins": []}],
+    }
+    facts_raw = json.dumps(manifest).encode("utf-8")
+
+    new_doc_text = "Batch requests support payloads up to 12 MB by default.\n"
+    old_doc_text = "Batch requests support payloads up to 5 MB by default.\n"
+    writer_raw = json.dumps(
+        {
+            "written": {"contents/docs/sample-product/overview.mdx": base64.b64encode(new_doc_text.encode()).decode()},
+            "deleted": [],
+            "patches": {"contents/docs/sample-product/overview.mdx": _git_unified_patch(old_doc_text, new_doc_text)},
+            "enforcers": [],
+        }
+    ).encode("utf-8")
+
+    task_state: dict[str, object] = {
+        REQUEST_STATE_KEY: request_json.dump_python(
+            req,
+            mode="json",
+            exclude={"docs_content_root", "source_repository", "source_commit_sha", "source_author_login"},
+        ),
+        SOURCE_CHANGE_STATE_KEY: source_change_json.dump_python(
+            SourceChange(repository="PostHog/posthog", commit_sha="3" * 40, author_login="octocat"),
+            mode="json",
+        ),
+        BASE_SHA_STATE_KEY: "d" * 40,
+        HEAD_BRANCH_STATE_KEY: "knowledge-writer/docs-abcdef012345",
+        "knowledge_writer_product_slug": "sample-product",
+        "knowledge_writer_facts_base_sha": "f" * 40,
+        PULL_REQUEST_STATE_KEY: None,
+        PULL_REQUEST_FAILURE_STATE_KEY: None,
+    }
+
+    run_dto = MagicMock(spec=TaskRunDTO)
+    run_dto.id = run_id
+    run_dto.task_id = task_id
+    run_dto.task_origin_product = tasks_facade.TaskOriginProduct.KNOWLEDGE_WRITER
+    run_dto.artifacts = [
+        {
+            "name": FACTS_CHANGE_ARTIFACT_NAME,
+            "type": "output",
+            "source": "agent_output",
+            "storage_path": "s3://facts-change",
+            "uploaded_at": "2026-12-02T12:00:00Z",
+        },
+        {
+            "name": WRITER_CHANGE_ARTIFACT_NAME,
+            "type": "output",
+            "source": "agent_output",
+            "storage_path": "s3://writer-change",
+            "uploaded_at": "2026-12-02T12:00:01Z",
+        },
+    ]
+
+    writer_cfg = WriterSettings(
+        team_id=team_id,
+        user_id=1,
+        docs_repository="PostHog/posthog.com",
+        source_repositories=("PostHog/posthog",),
+        docs_paths=("contents/docs",),
+    )
+
+    opened_bodies: list[str] = []
+
+    def fake_create_pr(repo_short: str, *, title: str, body: str, head_branch: str, draft: bool) -> dict:
+        assert repo_short == "posthog.com"
+        opened_bodies.append(body)
+        return {
+            "success": True,
+            "pr_number": 202,
+            "pr_url": "https://github.com/PostHog/posthog.com/pull/202",
+        }
+
+    def fake_api_request(method: str, path: str, **kwargs: object) -> MagicMock:
+        assert path.startswith("/repos/PostHog/posthog.com/")
+        if method == "GET" and "/git/commits/" in path:
+            return MagicMock(status_code=200, json=MagicMock(return_value={"tree": {"sha": "t" * 40}}))
+        if method == "POST" and "/git/" in path:
+            return MagicMock(status_code=201, json=MagicMock(return_value={"sha": "created"}))
+        raise AssertionError(f"unexpected {method} {path}")
+
+    fake_github = MagicMock(spec=GitHubIntegration)
+    fake_github.create_pull_request.side_effect = fake_create_pr
+    fake_github.api_request.side_effect = fake_api_request
+    fake_github.request_pull_request_reviews.return_value = {"success": True, "requested_reviewers": ["octocat"]}
+
+    docs_base_tree = BaseTree(
+        entries={
+            "contents": BaseEntry(mode=0o040000, oid="d1"),
+            "contents/docs": BaseEntry(mode=0o040000, oid="d2"),
+            "contents/docs/sample-product": BaseEntry(mode=0o040000, oid="d3"),
+            "contents/docs/sample-product/overview.mdx": BaseEntry(mode=REGULAR_FILE_MODE, oid="f1"),
+        },
+        texts={"contents/docs/sample-product/overview.mdx": old_doc_text},
+    )
+
+    def fake_read_artifact(
+        _run_id: object, _task_id: object, _team_id: int, *, storage_path: str
+    ) -> tuple[bytes, dict, None]:
+        if storage_path == "s3://facts-change":
+            return facts_raw, {}, None
+        return writer_raw, {}, None
+
+    def fake_update_state(
+        _tid: object, _team_id: int, key: str, updater: Callable[[object], tuple[object, None]]
+    ) -> None:
+        new_val, _ = updater(task_state.get(key))
+        task_state[key] = new_val
+
+    with (
+        patch("products.knowledge_writer.backend.logic.pull_requests.docs_github", return_value=fake_github),
+        patch("products.knowledge_writer.backend.logic.pull_requests.base_tree", return_value=docs_base_tree),
+        patch("products.knowledge_writer.backend.logic.pull_requests.open_pull_requests_flag_state", return_value=True),
+        patch("products.knowledge_writer.backend.logic.pull_requests.author_opt_in_state", return_value=True),
+        patch(
+            "products.knowledge_writer.backend.logic.pull_requests.github_app_login", return_value="posthog-app[bot]"
+        ),
+        patch("products.knowledge_writer.backend.logic.pull_requests.ground_draft") as mock_ground,
+        patch(
+            "products.knowledge_writer.backend.logic.pull_requests.Team.objects.get", return_value=SimpleNamespace(id=2)
+        ),
+        patch("products.tasks.backend.facade.api.get_task_run", return_value=run_dto),
+        patch(
+            "products.tasks.backend.facade.api.read_task_state_entry", side_effect=lambda _t, _tm, k: task_state.get(k)
+        ),
+        patch("products.tasks.backend.facade.api.update_task_state_entry", side_effect=fake_update_state),
+        patch("products.tasks.backend.facade.api.read_task_run_artifact", side_effect=fake_read_artifact),
+        patch("products.knowledge_writer.backend.settings.writer_settings", return_value=writer_cfg),
+        patch.dict(os.environ, {"KNOWLEDGE_WRITER_FACTS_REPOSITORY": "acme/register"}, clear=False),
+    ):
+        mock_ground.return_value = GroundingResult(ran=True, unsupported_lines=())
+
+        watched_prs: list[tuple[str, int]] = []
+
+        async def fake_start_pr_wf(_client: object, pr_inputs: PullRequestInputs) -> None:
+            watched_prs.append((pr_inputs.repository, pr_inputs.pull_request_number))
+
+        with (
+            patch(
+                "products.knowledge_writer.backend.temporal.publish_workflow.relaunch_run_without_base",
+                return_value=False,
+            ),
+            patch(
+                "products.knowledge_writer.backend.temporal.publish_workflow.drain_legacy_held_requests",
+                return_value=None,
+            ),
+            patch(
+                "products.knowledge_writer.backend.temporal.publish_workflow.start_pull_request_workflow",
+                side_effect=fake_start_pr_wf,
+            ),
+        ):
+            async with await WorkflowEnvironment.start_time_skipping() as env:
+                async with Worker(
+                    env.client,
+                    task_queue="test-kw-publish",
+                    workflows=[PublishWorkflow],
+                    activities=[
+                        publish_docs_pull_request_activity,
+                        settle_publication_activity,
+                        start_held_requests_activity,
+                    ],
+                    workflow_runner=UnsandboxedWorkflowRunner(),
+                ):
+                    await env.client.execute_workflow(
+                        PublishWorkflow.run,
+                        PublishInputs(task_run_id=str(run_id), team_id=team_id),
+                        id="test-publish-stages-facts",
+                        task_queue="test-kw-publish",
+                    )
+
+    assert watched_prs == [("PostHog/posthog.com", 202)]
+    assert len(opened_bodies) == 1
+    assert "PROD-API-F-0042: Caps batch payload size at 12 MB." in opened_bodies[0]
+    assert task_state[STAGED_FACTS_CHANGE_STATE_KEY] == {
+        "task_run_id": str(run_id),
+        "storage_path": "s3://facts-change",
+        "pull_request_number": 202,
+        "changed_pages": ["contents/docs/sample-product/overview.mdx"],
+    }

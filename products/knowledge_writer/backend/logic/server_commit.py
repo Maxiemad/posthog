@@ -278,6 +278,17 @@ def publish_ref(github: GitHubIntegration, docs_repository: str, head_branch: st
     return holds_commit_content(github, docs_repository, existing.json()["object"]["sha"], commit)
 
 
+def advance_ref(github: GitHubIntegration, repository: str, branch: str, commit: DocsCommit) -> None:
+    advanced = github.api_request(
+        "PATCH",
+        f"/repos/{repository}/git/refs/heads/{quote(branch, safe='/')}",
+        endpoint="/repos/{owner}/{repo}/git/refs/heads/{branch}",
+        json_body={"sha": commit.sha, "force": False},
+    )
+    if advanced.status_code != 200:
+        raise DocsCommitFailed(f"knowledge writer could not advance a branch: {advanced.status_code}")
+
+
 def holds_commit_content(github: GitHubIntegration, docs_repository: str, branch_sha: str, commit: DocsCommit) -> bool:
     head = github.api_request(
         "GET",

@@ -163,6 +163,12 @@ class TestLiteralMasking(SimpleTestCase):
                 "properties.credentials = '__masked_secret_1__'",
             ),
             (
+                "plural_secret_names",
+                "properties.passwords = 'shortish' OR properties.api_keys = 'other' OR properties.secrets = 'third'",
+                "properties.passwords = '__masked_secret_1__' OR properties.api_keys = '__masked_secret_2__' "
+                "OR properties.secrets = '__masked_secret_3__'",
+            ),
+            (
                 "token_counts_are_not_secret_fields",
                 "event = '$ai_generation' AND properties.$ai_input_tokens > 100 AND properties.$ai_output_tokens > 5 "
                 "AND properties.input_tokens > 1 AND properties.prompt_tokens > 2 AND properties.token_count > 3",

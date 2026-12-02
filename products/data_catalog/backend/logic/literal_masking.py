@@ -41,12 +41,12 @@ your answer needs such a value, copy its placeholder exactly. Do not change a pl
 one."""
 
 # Raise this when the masker starts to mask more, so a run drafts again each measure that an older masker let through.
-MASKING_VERSION = 5
+MASKING_VERSION = 6
 
-# A name names a secret field when its last word, or its last words joined, is one of these. Words split at each
-# separator and where a capital follows a lowercase letter, so `api_key`, `apiKey`, `x-api-key` and `access_token`
-# match. A plural or a count, such as `$ai_input_tokens` or `token_count`, does not match.
-_SECRET_NAMES = frozenset(
+# A name names a secret field when its last word, or its last words joined, is one of these or its plural. Words split
+# at each separator and where a capital follows a lowercase letter, so `api_key`, `apiKey`, `x-api-key`, `access_token`
+# and `passwords` match. A count, such as `token_count`, does not match.
+_SINGULAR_SECRET_NAMES = frozenset(
     {
         "token",
         "secret",
@@ -57,11 +57,12 @@ _SECRET_NAMES = frozenset(
         "apikey",
         "privatekey",
         "credential",
-        "credentials",
         "authorization",
         "cookie",
     }
 )
+# `tokens` stays out, because LLM token counts such as `$ai_input_tokens` and `prompt_tokens` end in it.
+_SECRET_NAMES = _SINGULAR_SECRET_NAMES | {f"{name}s" for name in _SINGULAR_SECRET_NAMES - {"token"}}
 _LONGEST_SECRET_NAME_WORDS = 2
 _NAME_WORD_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _NAME_WORD_SEPARATOR = re.compile(r"[^a-z0-9]+")

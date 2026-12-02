@@ -1,7 +1,7 @@
 import './NotebookAppBuilder.scss'
 
 import { useActions, useValues } from 'kea'
-import { useMemo, useState } from 'react'
+import { useContext, useMemo, useState } from 'react'
 
 import { IconExpand } from '@posthog/icons'
 import { LemonBanner, LemonButton, Spinner } from '@posthog/lemon-ui'
@@ -14,6 +14,7 @@ import { WidgetFrameSessionContext } from '../NotebookNodeGeneratedWidget/widget
 import { appSourceCells } from './notebookAppLayout'
 import { notebookAppViewerLogic, type ViewerProps } from './notebookAppViewerLogic'
 import { NotebookAppWidget } from './NotebookAppWidget'
+import { NotebookChartAppearanceContext } from './notebookChartAppearance'
 import { PublishedNotebookAppControls } from './PublishedNotebookAppControls'
 import { viewerCanvasInputs, viewerWidgetSession } from './viewerWidgetFrames'
 
@@ -27,6 +28,7 @@ export function PublishedNotebookCanvas({
     block: NotebookAppBlockApi
 }): JSX.Element {
     const logic = notebookAppViewerLogic(viewer)
+    const appearance = useContext(NotebookChartAppearanceContext)
     const {
         variables,
         results,
@@ -78,6 +80,8 @@ export function PublishedNotebookCanvas({
                         value={(nodeId, versionId) => ({
                             ...viewerWidgetSession(results?.outputs ?? {}, nodeId, versionId, block.canvas_exports, {
                                 inputs,
+                                chartSettings: appearance?.settings ?? release.layout.chart_settings,
+                                changeChart: appearance?.change,
                                 changeInput,
                                 refreshState: { auto, busy, dirty, failed },
                                 apply: () => {

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, NoReturn, Optional, cast
 
 from django.conf import settings
 from django.contrib.postgres.aggregates import ArrayAgg
+from django.core.exceptions import FieldDoesNotExist
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Prefetch, Q, QuerySet, deletion
 from django.http.request import RawPostDataException
@@ -317,6 +318,44 @@ def _mirror_stored_fields(source: FeatureFlag, target: FeatureFlag) -> None:
     """Bring a stale copy of a flag up to date with the row that was just written."""
     for field in source._meta.concrete_fields:
         setattr(target, field.attname, getattr(source, field.attname))
+
+
+_NO_STORED_VALUE = object()
+
+
+def _stale_check_comparable(field: str, value: object) -> object:
+    """The form in which the stale-write check compares a submitted, original or stored value of ``field``.
+
+    Tags and dashboard links are sets, so a reordered list is not a change. Tag names are compared the way
+    they are stored, so a change of case alone is not a change either. ``original_flag`` is client JSON, so
+    a value of another type is returned unchanged and compares unequal.
+    """
+    if not isinstance(value, list):
+        return value
+    if field == "tags":
+        return set(tagify_filter(value))
+    if field == "analytics_dashboards":
+        return {str(dashboard_id) for dashboard_id in value}
+    return value
+
+
+def _stored_value_for_stale_check(instance: FeatureFlag, field: str) -> object:
+    """The stored value of ``field``, read the way the serializer reads it, or ``_NO_STORED_VALUE``.
+
+    Tags and dashboard links live in other tables. Any other field must be a column of the flag row, because
+    only a column holds a value to compare. A write-only serializer field has no stored value.
+    """
+    if field == "tags":
+        return list(current_tag_names(instance))
+    if field == "analytics_dashboards":
+        return list(instance.analytics_dashboards.values_list("id", flat=True))
+    try:
+        model_field = FeatureFlag._meta.get_field(field)
+    except FieldDoesNotExist:
+        return _NO_STORED_VALUE
+    if not model_field.concrete or model_field.many_to_many:
+        return _NO_STORED_VALUE
+    return getattr(instance, field)
 
 
 def _carry_loaded_state(source: FeatureFlag, target: FeatureFlag) -> None:
@@ -3053,7 +3092,11 @@ class FeatureFlagSerializer(
                 _carry_loaded_state(instance, locked_instance)
 
                 with ImpersonatedContext(request):
-                    saved_instance = super().update(locked_instance, validated_data)
+                    # TaggedItemSerializerMixin.update writes the tags of initial_data. A stale save keeps unchanged
+                    # tags in initial_data after the stale-write check drops them from validated_data. Writing them
+                    # would revert the tags of another writer.
+                    saved_instance = super(TaggedItemSerializerMixin, self).update(locked_instance, validated_data)
+                    self._attempt_set_tags(validated_data.get("tags"), saved_instance)
 
                 # The write landed on the locked row, which is a different object from the one
                 # the caller handed us. A caller that keeps its own reference and re-serializes
@@ -3187,7 +3230,8 @@ class FeatureFlagSerializer(
         return {
             field: new_value
             for field, new_value in validated_data.items()
-            if field not in original_flag or new_value != original_flag[field]
+            if field not in original_flag
+            or _stale_check_comparable(field, new_value) != _stale_check_comparable(field, original_flag[field])
         }
 
     def _get_conflicting_changes(
@@ -3204,29 +3248,28 @@ class FeatureFlagSerializer(
         is trying to change it.
 
         If a field that the user is trying to change is different in the current_instance, then
-        there is a conflict.
+        there is a conflict. A field without a stored value never conflicts.
         """
 
         if original_flag is None or original_flag == {}:
             return []
 
-        # Get the fields that the user is trying to change
-        user_changes = [
-            field
-            for field, new_value in validated_data.items()
-            if field in original_flag and new_value != original_flag[field]
-        ]
-
-        # Return the fields that have conflicts
-        # Only include fields where the user's intended change is different from the current value
-        # AND the original value is different from the current value (indicating someone else changed it)
-        return [
-            field
-            for field in user_changes
-            if field in original_flag
-            and original_flag[field] != getattr(current_instance, field)
-            and validated_data[field] != getattr(current_instance, field)
-        ]
+        conflicts = []
+        for field, new_value in validated_data.items():
+            if field not in original_flag:
+                continue
+            original = _stale_check_comparable(field, original_flag[field])
+            submitted = _stale_check_comparable(field, new_value)
+            if submitted == original:
+                continue
+            stored = _stored_value_for_stale_check(current_instance, field)
+            if stored is _NO_STORED_VALUE:
+                continue
+            stored = _stale_check_comparable(field, stored)
+            # The original value differs from the stored one when another writer changed the field.
+            if original != stored and submitted != stored:
+                conflicts.append(field)
+        return conflicts
 
     def _find_disabled_dependencies(self, flag_to_check: FeatureFlag) -> list[FeatureFlag]:
         """Find all disabled flags that the given flag depends on."""

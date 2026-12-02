@@ -2216,6 +2216,149 @@ class TestFeatureFlag(APIBaseTest, ClickhouseTestMixin):
             self.assertEqual(feature_flag.last_modified_by, original_user)
             self.assertEqual(response.json()["filters"]["groups"][0]["rollout_percentage"], 45)
 
+    @parameterized.expand(
+        [
+            (
+                "server_renamed_user_tagged",
+                {"name": "Updated name"},
+                {"tags": ["alpha", "beta"]},
+                200,
+                "Updated name",
+                {"alpha", "beta"},
+            ),
+            (
+                "both_changed_tags_differently",
+                {"tags": ["alpha", "gamma"]},
+                {"tags": ["alpha", "beta"]},
+                409,
+                "original name",
+                {"alpha", "gamma"},
+            ),
+            (
+                "both_changed_tags_alike",
+                {"tags": ["alpha", "beta"]},
+                {"tags": ["Beta", "alpha"]},
+                200,
+                "original name",
+                {"alpha", "beta"},
+            ),
+            (
+                "server_tagged_user_renamed",
+                {"tags": ["alpha", "gamma"]},
+                {"name": "User name", "tags": ["alpha"]},
+                200,
+                "User name",
+                {"alpha", "gamma"},
+            ),
+            (
+                "user_sent_field_without_stored_value",
+                {"name": "Updated name"},
+                {"creation_context": "experiments"},
+                200,
+                "Updated name",
+                {"alpha"},
+            ),
+        ]
+    )
+    @patch("products.feature_flags.backend.api.feature_flag.report_user_action")
+    def test_stale_update_compares_tags_with_the_stored_tags(
+        self,
+        _name,
+        server_change,
+        user_change,
+        expected_status,
+        expected_name,
+        expected_tags,
+        mock_report_user_action,
+    ):
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/feature_flags/",
+            {"name": "original name", "key": "stale-tag", "tags": ["alpha"]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        flag_id = response.json()["id"]
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/feature_flags/{flag_id}",
+            {**server_change, "version": 1},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/feature_flags/{flag_id}",
+            {
+                **user_change,
+                "version": 1,
+                "original_flag": {
+                    "name": "original name",
+                    "key": "stale-tag",
+                    "tags": ["alpha"],
+                    "creation_context": "feature_flags",
+                },
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, expected_status, response.json())
+        if expected_status == 200:
+            self.assertEqual(set(response.json()["tags"]), expected_tags)
+        flag = FeatureFlag.objects.get(id=flag_id)
+        self.assertEqual(flag.name, expected_name)
+        self.assertEqual(set(flag.tagged_items.values_list("tag__name", flat=True)), expected_tags)
+
+    @parameterized.expand(
+        [
+            ("server_renamed_user_linked", "rename", 200),
+            ("both_linked_different_dashboards", "link", 409),
+        ]
+    )
+    @patch("products.feature_flags.backend.api.feature_flag.report_user_action")
+    def test_stale_update_compares_analytics_dashboards_with_the_stored_links(
+        self, _name, server_change, expected_status, mock_report_user_action
+    ):
+        first, second, third = (
+            Dashboard.objects.create(team=self.team, name=f"dashboard {i}", created_by=self.user) for i in range(3)
+        )
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/feature_flags/",
+            {"name": "original name", "key": "stale-dashboards", "analytics_dashboards": [first.id]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        flag_id = response.json()["id"]
+
+        server_body = (
+            {"name": "Updated name"} if server_change == "rename" else {"analytics_dashboards": [first.id, second.id]}
+        )
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/feature_flags/{flag_id}",
+            {**server_body, "version": 1},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        stored_before = set(
+            FeatureFlagDashboards.objects.filter(feature_flag_id=flag_id).values_list("dashboard_id", flat=True)
+        )
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/feature_flags/{flag_id}",
+            {
+                "analytics_dashboards": [first.id, third.id],
+                "version": 1,
+                "original_flag": {"name": "original name", "analytics_dashboards": [first.id]},
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, expected_status, response.json())
+        expected_links = stored_before | {third.id} if expected_status == 200 else stored_before
+        self.assertEqual(
+            set(FeatureFlagDashboards.objects.filter(feature_flag_id=flag_id).values_list("dashboard_id", flat=True)),
+            expected_links,
+        )
+
     @patch("products.feature_flags.backend.api.feature_flag.report_user_action")
     def test_updating_feature_flag_does_not_fail_when_version_not_in_request(self, mock_report_user_action):
         with time_machine.travel("2021-08-25T22:09:14.252Z", tick=False) as frozen_datetime:

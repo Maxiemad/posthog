@@ -43,7 +43,7 @@ your answer needs such a value, copy its placeholder exactly. Do not change a pl
 one."""
 
 # Raise this when the masker starts to mask more, so a run drafts again each measure that an older masker let through.
-MASKING_VERSION = 7
+MASKING_VERSION = 8
 
 # A name names a secret field when its last word, or its last words joined, is one of these or its plural. Words split
 # at each separator and where a capital follows a lowercase letter, so `api_key`, `apiKey`, `x-api-key`, `access_token`
@@ -124,6 +124,8 @@ _SECRET_SHAPES = (
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     # The user and the password in a URL, such as `https://user:password@example.com/`.
     re.compile(r"(?<=://)[^/\s:@']+:[^/\s@']+(?=@)"),
+    # The password in a URL without a user name, such as `redis://:password@example.com/`.
+    re.compile(r"(?<=://:)[^/\s@']+(?=@)"),
 )
 # An email address and a UUID are long and mix letters and digits, but they are not random strings, so the masker
 # leaves them as they are.

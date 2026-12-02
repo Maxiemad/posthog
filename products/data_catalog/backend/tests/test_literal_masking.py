@@ -29,6 +29,11 @@ class TestLiteralMasking(SimpleTestCase):
                 "properties.url = 'https://__masked_secret_1__@example.com/feed'",
             ),
             (
+                "a_password_in_a_url_without_a_user_name",
+                "properties.url = 'redis://:hunter22@cache.example:6379/0'",
+                "properties.url = 'redis://:__masked_secret_1__@cache.example:6379/0'",
+            ),
+            (
                 "a_field_named_like_a_secret",
                 "properties.api_key = 'short'",
                 "properties.api_key = '__masked_secret_1__'",
@@ -236,7 +241,8 @@ class TestLiteralMasking(SimpleTestCase):
             (
                 "other_values_and_numbers_stay",
                 "event = 'checkout_v2_step3_completed_for_web' AND properties.project = 'phc_FakePublicToken0123456789' "
-                "AND timestamp > '2026-01-01T00:00:00.000Z' AND properties.amount > 100",
+                "AND timestamp > '2026-01-01T00:00:00.000Z' AND properties.amount > 100 "
+                "AND properties.url = 'redis://cache.example:6379/0'",
                 None,
             ),
         ]

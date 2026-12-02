@@ -30,6 +30,7 @@ export function PublishedNotebookCanvas({
     const {
         variables,
         results,
+        queryStates,
         publishedResults,
         dirty,
         auto,
@@ -76,18 +77,25 @@ export function PublishedNotebookCanvas({
                 ) : (
                     <WidgetFrameSessionContext.Provider
                         value={(nodeId, versionId) => ({
-                            ...viewerWidgetSession(results?.outputs ?? {}, nodeId, versionId, block.canvas_exports, {
-                                inputs,
-                                changeInput,
-                                refreshState: { auto, busy, dirty, failed },
-                                apply: () => {
-                                    if (!logic.values.resultsLoading) {
-                                        refresh(!logic.values.dirty)
-                                    }
+                            ...viewerWidgetSession(
+                                results?.outputs ?? {},
+                                nodeId,
+                                versionId,
+                                block.canvas_exports,
+                                {
+                                    inputs,
+                                    changeInput,
+                                    refreshState: { auto, busy, dirty, failed },
+                                    apply: () => {
+                                        if (!logic.values.resultsLoading) {
+                                            refresh(!logic.values.dirty)
+                                        }
+                                    },
+                                    setAuto,
+                                    setLegacyControls,
                                 },
-                                setAuto,
-                                setLegacyControls,
-                            }),
+                                queryStates
+                            ),
                             refreshVersionBindings: refresh,
                         })}
                     >

@@ -217,6 +217,26 @@ class TestLiteralMasking(SimpleTestCase):
                 None,
             ),
             (
+                "a_secret_name_before_a_number",
+                "properties.api_key_2 = 'hunter22' OR properties.password1 = 'shortish'",
+                "properties.api_key_2 = '__masked_secret_1__' OR properties.password1 = '__masked_secret_2__'",
+            ),
+            (
+                "a_basic_authorization_value",
+                "properties.header = 'Basic dXNlcjpodW50ZXIy'",
+                "properties.header = 'Basic __masked_secret_1__'",
+            ),
+            (
+                "a_basic_authorization_value_with_padding",
+                "event = 'api_request' -- sent basic YW5uOnB3MTI=",
+                "event = 'api_request' -- sent basic __masked_secret_1__",
+            ),
+            (
+                "words_behind_basic_stay",
+                "properties.plan IN ('Basic plan', 'Basic subscription', 'Basic enterprise') AND properties.name = 'basic'",
+                None,
+            ),
+            (
                 "token_counts_are_not_secret_fields",
                 "event = '$ai_generation' AND properties.$ai_input_tokens > 100 AND properties.$ai_output_tokens > 5 "
                 "AND properties.input_tokens > 1 AND properties.prompt_tokens > 2 AND properties.token_count > 3",

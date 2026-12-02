@@ -14,6 +14,7 @@ such as email addresses, IP addresses and ids, go to the model and into the stor
 
 import re
 import json
+from base64 import b64decode
 from bisect import bisect_left
 from collections.abc import Iterable, Sequence
 from urllib.parse import unquote
@@ -43,7 +44,7 @@ your answer needs such a value, copy its placeholder exactly. Do not change a pl
 one."""
 
 # Raise this when the masker starts to mask more, so a run drafts again each measure that an older masker let through.
-MASKING_VERSION = 10
+MASKING_VERSION = 11
 
 # A name names a secret field when its last word, or its last words joined, is one of these or its plural. Words split
 # at each separator and where a capital follows a lowercase letter, so `api_key`, `apiKey`, `x-api-key`, `access_token`
@@ -75,7 +76,8 @@ _SECRET_HOLDER_WORDS = frozenset(
     word + plural for word in ("key", "value", "field", "code", "text", "string") for plural in ("", "s")
 ) | {"hash", "hashes"}
 _NAME_WORD_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
-_NAME_WORD_SEPARATOR = re.compile(r"[^a-z0-9]+")
+# A digit separates words too, so `api_key_2` and `password1` match.
+_NAME_WORD_SEPARATOR = re.compile(r"[^a-z]+")
 # HogQL takes function names in any case, so the names are compared in lowercase.
 _COMPARISON_CALLS = frozenset(
     {
@@ -160,6 +162,7 @@ _URL_PARAMETER_VALUE = re.compile(r"(?<=[?&])([^=&#?\s]+)=([^&#\s]+)")
 # times. Event names, property values and dates touch a digit a few times at most.
 _RANDOM_MIN_CHARS = 24
 _RANDOM_MIN_LETTER_DIGIT_TOUCHES = 6
+_BASIC_VALUE = re.compile(r"\bbasic\s+([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9+/=])", re.IGNORECASE)
 # A random string inside a longer text, such as the token after `Bearer ` or the last part of a webhook URL.
 _TOKEN = re.compile(rf"[A-Za-z0-9_.+~-]{{{_RANDOM_MIN_CHARS},}}")
 # A shorter known secret matches too much other text, such as a number or a keyword, outside the literal it came from.
@@ -199,6 +202,16 @@ def _looks_random(text: str) -> bool:
     return touches >= _RANDOM_MIN_LETTER_DIGIT_TOUCHES
 
 
+def _is_user_and_password(encoded: str) -> bool:
+    """Whether the value after ``Basic`` decodes to ``user:password``, which a word such as ``subscription`` does not."""
+    unpadded = encoded.rstrip("=")
+    try:
+        decoded = b64decode(unpadded + "=" * (-len(unpadded) % 4)).decode()
+    except ValueError:
+        return False
+    return ":" in decoded and decoded.isprintable()
+
+
 def _secret_spans(text: str, known: re.Pattern[str] | None = None) -> list[_Span]:
     """The parts of ``text`` that have a secret shape or match ``known``, in text order, without overlaps."""
     found: list[_Span] = [
@@ -216,6 +229,11 @@ def _secret_spans(text: str, known: re.Pattern[str] | None = None) -> list[_Span
             or _looks_random(unquote(match.group(2)))
             or _names_a_secret([unquote(match.group(1))])
         )
+    found.extend(
+        _Span(start=match.start(1), end=match.end(1))
+        for match in _BASIC_VALUE.finditer(text)
+        if _is_user_and_password(match.group(1))
+    )
     found.extend(
         _Span(start=match.start(), end=match.end()) for match in _TOKEN.finditer(text) if _looks_random(match.group(0))
     )

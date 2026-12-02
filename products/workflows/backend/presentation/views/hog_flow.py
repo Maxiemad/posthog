@@ -2469,6 +2469,7 @@ class HogFlowActionSerializer(serializers.Serializer):
                 unchanged=get_team is None or (stored_config is not None and stored_config == data.get("config")),
                 published=isinstance(stored_config, dict) and "experiment_id" in stored_config,
                 enabled=_ab_tests_enabled_once,
+                team_id=get_team().id if get_team else None,
             )
             if data["config"].get("goal") is not None:
                 goal = HogFlowConversionSerializer(data=data["config"]["goal"])

@@ -21,6 +21,8 @@ from posthog.constants import AvailableFeature
 from posthog.models import Organization, Team, User
 from posthog.models.oauth import OAuthApplication
 from posthog.models.organization import OrganizationMembership
+from posthog.models.personal_api_key import PersonalAPIKey
+from posthog.models.utils import generate_random_token_personal, hash_key_value
 from posthog.temporal.oauth import SIGNALS_APP_CLIENT_ID_DEV
 
 from products.access_control.backend.models.access_control import AccessControl
@@ -444,6 +446,33 @@ class TestMetricSuggestionAPI(APIBaseTest):
             item["proposal"]["name"]: [chart["insight_short_id"] for chart in item["proposal"]["charts"]]
             for item in response.json()["results"]
         } == expected
+
+    @parameterized.expand(
+        [
+            ("list_without_query_scope", "list", ["data_catalog:read"], status.HTTP_403_FORBIDDEN),
+            ("list_with_query_scope", "list", ["data_catalog:read", "query:read"], status.HTTP_200_OK),
+            ("dismiss_without_query_scope", "dismiss", ["data_catalog:write"], status.HTTP_403_FORBIDDEN),
+            ("dismiss_with_query_scope", "dismiss", ["data_catalog:write", "query:read"], status.HTTP_204_NO_CONTENT),
+        ]
+    )
+    def test_a_token_needs_the_query_scope_to_read_or_dismiss_a_suggestion(
+        self, _name: str, action: str, scopes: list[str], expected_status: int
+    ) -> None:
+        self._store(_proposal("paidRevenue"))
+        [suggestion] = suggested_metrics(self.team.id)
+        raw_key = generate_random_token_personal()
+        PersonalAPIKey.objects.create(label="k", user=self.user, secure_value=hash_key_value(raw_key), scopes=scopes)
+        # Without the session, only the token can give access.
+        self.client.logout()
+
+        with patch(_UI_FLAG, return_value=True):
+            response = (
+                self.client.get(self.url, HTTP_AUTHORIZATION=f"Bearer {raw_key}")
+                if action == "list"
+                else self.client.post(f"{self.url}{suggestion.id}/dismiss/", HTTP_AUTHORIZATION=f"Bearer {raw_key}")
+            )
+
+        assert response.status_code == expected_status, response.content
 
     @parameterized.expand(
         [

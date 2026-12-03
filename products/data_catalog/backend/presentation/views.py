@@ -717,6 +717,10 @@ class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
     scope_object_write_actions = ["refresh", "dismiss"]
     lookup_value_regex = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 
+    def dangerously_get_required_scopes(self, request: Request, view: APIView) -> list[str] | None:
+        # Each suggestion holds text from the project's queries, so the catalog scope alone is not enough.
+        return ["data_catalog:read", "query:read"] if getattr(view, "action", None) == "list" else None
+
     def _require_enabled(self, request: Request) -> None:
         # A 404 rather than a 403, so the write endpoints stay invisible until the flag is on for the person.
         if not api.proposed_metrics_enabled(cast(User, request.user), self.team):
@@ -807,6 +811,7 @@ class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
                 description="Proposed metrics are not on for you, or the list you may see holds no such suggestion."
             ),
         },
+        required_scopes=["data_catalog:write", "query:read"],
     )
     def dismiss(self, request: Request, pk: str, **kwargs) -> Response:
         """Dismiss a proposed metric for the whole project. A later run does not bring it back."""

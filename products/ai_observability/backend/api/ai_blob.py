@@ -1,7 +1,8 @@
+import re
 from typing import TYPE_CHECKING, cast
 
 from django.conf import settings
-from django.http import HttpResponse
+from django.http import HttpResponse, StreamingHttpResponse
 
 from drf_spectacular.utils import extend_schema
 from rest_framework import viewsets
@@ -10,7 +11,9 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.request import Request
 
 from posthog.api.routing import TeamAndOrgViewSetMixin
+from posthog.api.streaming import ClosableAsyncStream, streaming_response
 from posthog.storage import object_storage
+from posthog.storage.object_storage import ObjectStorageRangeNotSatisfiable, StoredObjectStream
 
 from products.access_control.backend.facade.api import (
     get_restricted_properties_with_group_type_index_for_team,
@@ -23,12 +26,37 @@ if TYPE_CHECKING:
     from posthog.models import User
 
 SCRIPTABLE_IMAGE_MIMES = {"image/svg+xml"}
+INLINE_MIME_PREFIXES = ("image/", "audio/", "video/")
+INLINE_MIMES = {"application/pdf"}
+SINGLE_BYTE_RANGE = re.compile(r"^bytes=(\d+-\d*|-\d+)$")
+CACHE_CONTROL = "private, max-age=86400, immutable"
 
 
-def _is_inline_image(content_type: str | None) -> bool:
-    if content_type is None:
+def _disposition(content_type: str | None) -> tuple[str, bool]:
+    base_type = (content_type or "").split(";")[0].strip().lower()
+    is_inline = base_type not in SCRIPTABLE_IMAGE_MIMES and (
+        base_type.startswith(INLINE_MIME_PREFIXES) or base_type in INLINE_MIMES
+    )
+    return (base_type, False) if is_inline else ("application/octet-stream", True)
+
+
+def _single_byte_range(header: str | None) -> str | None:
+    return header if header and SINGLE_BYTE_RANGE.match(header) else None
+
+
+def _bodiless_response(status: int, headers: dict[str, str] | None = None) -> HttpResponse:
+    response = HttpResponse(status=status, headers=headers)
+    # Django defaults to text/html, which makes CSPMiddleware attach the app's HTML policy instead of
+    # `default-src 'none'`. A browser merges the headers of a 304 into its cached copy of the blob.
+    del response["Content-Type"]
+    return response
+
+
+def _etag_matches(header: str | None, etag: str) -> bool:
+    if not header:
         return False
-    return content_type.startswith("image/") and content_type not in SCRIPTABLE_IMAGE_MIMES
+    candidates = [candidate.strip().removeprefix("W/") for candidate in header.split(",")]
+    return "*" in candidates or etag in candidates
 
 
 class AIBlobViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
@@ -49,22 +77,49 @@ class AIBlobViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
 
     @extend_schema(exclude=True)
     @action(detail=False, methods=["GET"], url_path=r"v1/sha256/(?P<hash>[0-9a-f]{64})")
-    def serve(self, request: Request, hash: str, **kwargs) -> HttpResponse:
+    def serve(self, request: Request, hash: str, **kwargs) -> HttpResponse | StreamingHttpResponse:
         if self._content_is_restricted(request):
             raise PermissionDenied("You do not have access to AI content properties.")
-        result = object_storage.read_object(
-            blob_key(self.team_id, hash), bucket=settings.AI_BLOB_S3_BUCKET, missing_ok=True
-        )
-        if result is None:
-            return HttpResponse(status=404)
-        body, content_type = result
-        if _is_inline_image(content_type):
-            response = HttpResponse(body, content_type=content_type)
-        else:
-            response = HttpResponse(body, content_type="application/octet-stream")
+        etag = f'"{hash}"'
+        if _etag_matches(request.headers.get("If-None-Match"), etag):
+            return _bodiless_response(304, {"ETag": etag, "Cache-Control": CACHE_CONTROL})
+        try:
+            stream = object_storage.open_object(
+                blob_key(self.team_id, hash),
+                bucket=settings.AI_BLOB_S3_BUCKET,
+                byte_range=_single_byte_range(request.headers.get("Range")),
+            )
+        except ObjectStorageRangeNotSatisfiable:
+            return _bodiless_response(416, {"Accept-Ranges": "bytes"})
+        if stream is None:
+            return _bodiless_response(404)
+        body = ClosableAsyncStream(stream.chunks, close=stream.close)
+        try:
+            return self._blob_response(request, stream, body, etag)
+        except BaseException:
+            body.close()
+            raise
+
+    def _blob_response(
+        self, request: Request, stream: StoredObjectStream, body: ClosableAsyncStream, etag: str
+    ) -> HttpResponse | StreamingHttpResponse:
+        content_type, is_attachment = _disposition(stream.content_type)
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": CACHE_CONTROL,
+            "ETag": etag,
+            "X-Content-Type-Options": "nosniff",
+        }
+        if stream.content_length is not None:
+            headers["Content-Length"] = str(stream.content_length)
+        if stream.content_range:
+            headers["Content-Range"] = stream.content_range
+        if is_attachment:
             # Bare attachment: a filename here would override the frontend's `download` attribute.
-            response["Content-Disposition"] = "attachment"
-        response["Cache-Control"] = "private, max-age=86400, immutable"
-        response["ETag"] = f'"{hash}"'
-        response["X-Content-Type-Options"] = "nosniff"
-        return response
+            headers["Content-Disposition"] = "attachment"
+        status = 206 if stream.content_range else 200
+        if request.method == "HEAD":
+            # Django's ASGI handler sends a streaming body for HEAD too, so HEAD gets an empty response.
+            body.close()
+            return HttpResponse(status=status, content_type=content_type, headers=headers)
+        return streaming_response(body, content_type=content_type, status=status, headers=headers)

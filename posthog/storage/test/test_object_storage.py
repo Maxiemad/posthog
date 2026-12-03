@@ -24,6 +24,7 @@ from posthog.storage.object_storage import (
     MULTIPART_MIN_PART_BYTES,
     ObjectStorage,
     ObjectStorageError,
+    ObjectStorageRangeNotSatisfiable,
     StoredObjectSummary,
     UnavailableStorage,
     append,
@@ -409,6 +410,75 @@ class TestObjectStorageListObjectSummaries(SimpleTestCase):
 
         with self.assertRaises(ObjectStorageError):
             storage.list_object_summaries("test-bucket", "p/")
+
+
+class TestObjectStorageOpenObject(SimpleTestCase):
+    def test_passes_range_and_does_not_read_body(self) -> None:
+        body = MagicMock()
+        body.iter_chunks.return_value = iter([b"ab", b"cd"])
+        mock_client = MagicMock()
+        mock_client.get_object.return_value = {
+            "Body": body,
+            "ContentType": "video/mp4",
+            "ContentLength": 4,
+            "ContentRange": "bytes 0-3/10",
+        }
+
+        stream = ObjectStorage(mock_client).open_object("test-bucket", "test-key", byte_range="bytes=0-3")
+
+        assert stream is not None
+        assert mock_client.get_object.call_args.kwargs == {
+            "Bucket": "test-bucket",
+            "Key": "test-key",
+            "Range": "bytes=0-3",
+        }
+        body.read.assert_not_called()
+        assert (stream.content_type, stream.content_length, stream.content_range) == ("video/mp4", 4, "bytes 0-3/10")
+        assert list(stream.chunks) == [b"ab", b"cd"]
+        stream.close()
+        body.close.assert_called_once()
+
+    def test_omits_range_when_not_requested(self) -> None:
+        mock_client = MagicMock()
+        mock_client.get_object.return_value = {"Body": MagicMock()}
+
+        stream = ObjectStorage(mock_client).open_object("test-bucket", "test-key")
+
+        assert stream is not None
+        assert mock_client.get_object.call_args.kwargs == {"Bucket": "test-bucket", "Key": "test-key"}
+        assert (stream.content_type, stream.content_length, stream.content_range) == (None, None, None)
+
+    def test_missing_key_is_none(self) -> None:
+        mock_client = MagicMock()
+        mock_client.get_object.side_effect = ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")  # type: ignore[arg-type]
+
+        assert ObjectStorage(mock_client).open_object("test-bucket", "gone") is None
+
+    @parameterized.expand(
+        [
+            (
+                "invalid_range",
+                ClientError({"Error": {"Code": "InvalidRange"}}, "GetObject"),  # type: ignore[arg-type]
+                ObjectStorageRangeNotSatisfiable,
+            ),
+            (
+                "access_denied",
+                ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"),  # type: ignore[arg-type]
+                ObjectStorageError,
+            ),
+            ("connection_failure", ConnectionError("connection reset"), ObjectStorageError),
+        ]
+    )
+    def test_errors_raise(self, _name: str, error: Exception, expected: type[Exception]) -> None:
+        mock_client = MagicMock()
+        mock_client.get_object.side_effect = error
+
+        with self.assertRaises(expected) as raised:
+            ObjectStorage(mock_client).open_object("test-bucket", "test-key", byte_range="bytes=99-")
+        assert type(raised.exception) is expected
+
+    def test_unavailable_storage_has_nothing_to_open(self) -> None:
+        assert UnavailableStorage().open_object("test-bucket", "test-key") is None
 
 
 class TestObjectStorageClientFactory(SimpleTestCase):

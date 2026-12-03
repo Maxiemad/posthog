@@ -1587,6 +1587,7 @@ class ExperimentDefinition:
 
     variant_rollouts: dict[str, int]
     primary_metric: dict[str, Any] | None
+    created_by_id: int | None
 
 
 @frozen

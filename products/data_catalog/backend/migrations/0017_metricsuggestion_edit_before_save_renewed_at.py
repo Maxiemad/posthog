@@ -6,7 +6,7 @@ from django.db import migrations, models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("data_catalog", "0016_metricsuggestion_sample_sql_dismissed"),
+        ("data_catalog", "0016_metricsuggestion_sample_sql"),
     ]
 
     operations = [
@@ -24,7 +24,7 @@ class Migration(migrations.Migration):
             name="renewed_at",
             field=models.DateTimeField(
                 db_default=django.db.models.functions.datetime.Now(),
-                help_text="When a run last listed this measure. A row that is not dismissed and not renewed for 30 days is deleted.",
+                help_text="When a run last listed this measure. A row that no run renews for 30 days is deleted.",
                 null=True,
             ),
         ),

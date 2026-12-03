@@ -14,7 +14,6 @@ class Migration(migrations.Migration):
         SafeAddIndexConcurrently(
             model_name="metricsuggestion",
             index=models.Index(
-                condition=models.Q(("dismissed", False)),
                 fields=["renewed_at"],
                 name="dc_metric_sugg_expiry_idx",
             ),

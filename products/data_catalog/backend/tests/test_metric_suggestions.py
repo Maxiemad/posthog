@@ -35,7 +35,6 @@ from products.data_catalog.backend.logic.metric_suggestions import (
     RunHolder,
     SuggestionRun,
     delete_expired_suggestions,
-    dismiss_suggestion,
     store_suggestions,
     suggest_metrics_for_team,
     suggested_metrics,
@@ -63,7 +62,6 @@ REFUND = (
 )
 END = datetime(2026, 10, 20, tzinfo=UTC)
 WINDOW = UsageWindow(start=END - timedelta(days=28), end=END)
-READER = UsageReader(visible_metric_ids=frozenset(), denied_tables=frozenset())
 
 _DRAFTS: dict[str, dict[str, Any]] = {
     "purchase": {"keep": True, "name": "paidRevenue", "definition": REVENUE, "merge_key": "paid revenue"},
@@ -345,25 +343,6 @@ class TestSuggestMetricsForTeam(BaseTest):
 
         assert (first.skipped, manual.skipped) == (False, True)
 
-    def test_a_dismissed_measure_keeps_no_text_and_a_later_run_neither_drafts_it_nor_writes_to_it(self) -> None:
-        shapes = [self._shape(1, REVENUE), self._shape(3, DURATION)]
-        self._run(_Drafter(), shapes)
-        [revenue] = [item for item in suggested_metrics(self.team.id) if item.proposal.name == "paidRevenue"]
-        texts = ("name", "description", "definition", "merge_key", "proposal", "sample_sql")
-
-        dismissed = dismiss_suggestion(self.team.id, revenue.id, READER)
-        cleared = MetricSuggestion.objects.for_team(self.team.id).values(*texts).get(dismissed=True)
-        later = _Drafter()
-        # A new draft model redrafts every measure that is not dismissed.
-        with patch.object(metric_suggestions, "DRAFT_CACHE_KEY", "an-invented-newer-model"):
-            self._run(later, shapes)
-
-        assert dismissed
-        assert cleared == dict.fromkeys(texts, "") | {"proposal": None}
-        assert [prompt for prompt in later.prompts if "purchase" in prompt] == []
-        assert MetricSuggestion.objects.for_team(self.team.id).values(*texts).get(dismissed=True) == cleared
-        assert [item.proposal.name for item in suggested_metrics(self.team.id)] == ["proSessionLength"]
-
     def test_the_model_and_the_store_get_no_secret_and_every_other_value_as_it_is(self) -> None:
         drafter = _Drafter()
 
@@ -424,12 +403,8 @@ class TestSuggestMetricsForTeam(BaseTest):
             "proSessionLength"
         ]
 
-    def test_the_cleanup_deletes_each_row_no_run_renewed_except_a_dismissed_one_also_for_a_team_without_runs(
-        self,
-    ) -> None:
+    def test_the_cleanup_deletes_each_row_no_run_renewed_also_for_a_team_without_runs(self) -> None:
         self._run(_Drafter(), [self._shape(1, REVENUE), self._shape(2, ERRORS), self._shape(3, DURATION)])
-        [revenue] = [item for item in suggested_metrics(self.team.id) if item.proposal.name == "paidRevenue"]
-        dismiss_suggestion(self.team.id, revenue.id, READER)
         before_the_lifetime = END - timedelta(days=40)
         MetricSuggestion.objects.for_team(self.team.id).update(renewed_at=before_the_lifetime)
         other_team = Team.objects.create(organization=Organization.objects.create(name="Other org"), name="Other")
@@ -443,15 +418,10 @@ class TestSuggestMetricsForTeam(BaseTest):
         self._run(_Drafter(), [self._shape(3, DURATION)])
         deleted = delete_expired_suggestions(END - timedelta(days=30))
 
-        assert deleted == 2
-        assert sorted(
-            MetricSuggestion.objects.unscoped().values_list("team_id", "fingerprint_digest", "dismissed")
-        ) == sorted(
-            [
-                (self.team.id, revenue.proposal.fingerprint_digests[0], True),
-                (self.team.id, extract_measures(DURATION)[0].digest, False),
-            ]
-        )
+        assert deleted == 3
+        assert list(MetricSuggestion.objects.unscoped().values_list("team_id", "fingerprint_digest")) == [
+            (self.team.id, extract_measures(DURATION)[0].digest)
+        ]
 
 
 _SUGGESTIONS = "products.data_catalog.backend.logic.metric_suggestions"

@@ -1,5 +1,4 @@
 from django.db import models
-from django.db.models import Q
 from django.db.models.functions import Now
 
 from posthog.models.scoping.root_mixin import TeamScopedRootMixin
@@ -44,11 +43,6 @@ class MetricSuggestion(TeamScopedRootMixin, UUIDModel):
         help_text="An example query of the measure from the latest run that proposed it, cut to the stored length. "
         "A read of the list checks it against the reader's table access.",
     )
-    dismissed = models.BooleanField(
-        default=False,
-        db_default=False,
-        help_text="A person dismissed a proposal that merges this measure, so the list hides it.",
-    )
     edit_before_save = models.BooleanField(
         default=False,
         db_default=False,
@@ -60,8 +54,7 @@ class MetricSuggestion(TeamScopedRootMixin, UUIDModel):
     renewed_at = models.DateTimeField(
         null=True,
         db_default=Now(),
-        help_text="When a run last listed this measure. A row that is not dismissed and not renewed for 30 days is "
-        "deleted.",
+        help_text="When a run last listed this measure. A row that no run renews for 30 days is deleted.",
     )
 
     class Meta:
@@ -70,7 +63,7 @@ class MetricSuggestion(TeamScopedRootMixin, UUIDModel):
         ]
         indexes = [
             # The weekly cleanup finds the expired rows of every team, so the team-led index cannot serve it.
-            models.Index(fields=["renewed_at"], condition=Q(dismissed=False), name="dc_metric_sugg_expiry_idx"),
+            models.Index(fields=["renewed_at"], name="dc_metric_sugg_expiry_idx"),
         ]
 
     def __str__(self) -> str:

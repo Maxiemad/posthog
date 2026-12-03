@@ -8,11 +8,9 @@ import asyncio
 import dataclasses
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta
-from uuid import UUID
 
 from django.conf import settings
 from django.db import connection, transaction
-from django.db.models import Q
 from django.utils import timezone
 
 import structlog
@@ -67,15 +65,6 @@ SUGGESTION_LIFETIME = timedelta(days=30)
 # One delete takes at most a batch, and one cleanup at most this many batches. A row left over waits for the next run.
 _EXPIRY_BATCH = 1000
 _EXPIRY_MAX_BATCHES = 100
-_CLEARED_ON_DISMISS: dict[str, str | bool | None] = {
-    "name": "",
-    "description": "",
-    "definition": "",
-    "merge_key": "",
-    "proposal": None,
-    "edit_before_save": False,
-    "sample_sql": "",
-}
 
 _PROPOSAL_ADAPTER = TypeAdapter(ProposedMetric)
 
@@ -147,36 +136,24 @@ class SuggestionRun:
 
 
 def stored_drafts(team_id: int, digests: Iterable[str]) -> dict[str, ProposalDraft | None]:
-    """The stored draft of each measure, or None for a measure the drafter called noise or a person dismissed.
+    """The stored draft of each measure, or None for a measure the drafter called noise.
 
     A draft from another model or another masking version is not reused, so such a change redrafts every measure once.
     A draft that holds a placeholder is not reused either: each run numbers its placeholders afresh, so the stored
-    placeholder can stand for another secret in this run. A dismissed measure counts as stored whatever its model, so a
-    run neither drafts it again nor writes text into its row.
+    placeholder can stand for another secret in this run.
     """
     rows = MetricSuggestion.objects.for_team(team_id).filter(
-        Q(draft_model=DRAFT_CACHE_KEY) | Q(dismissed=True), fingerprint_digest__in=list(digests)
+        fingerprint_digest__in=list(digests), draft_model=DRAFT_CACHE_KEY
     )
     return {
         row.fingerprint_digest: None
-        if row.noise or row.dismissed
+        if row.noise
         else ProposalDraft(
             name=row.name, description=row.description, definition=row.definition, merge_key=row.merge_key
         )
         for row in rows
-        if row.noise
-        or row.dismissed
-        or not any(holds_placeholder(text) for text in (row.name, row.description, row.definition))
+        if row.noise or not any(holds_placeholder(text) for text in (row.name, row.description, row.definition))
     }
-
-
-def _lock_suggestions(canonical_team_id: int) -> None:
-    """Hold the team's suggestion writes until the transaction ends. Call it inside ``transaction.atomic``."""
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-            [f"data-catalog-metric-suggestions:{canonical_team_id}"],
-        )
 
 
 def store_suggestions(
@@ -193,8 +170,8 @@ def store_suggestions(
     ``sample_sql`` holds an example query of each measure. Each measure of a proposal stores it, because a read of
     the list checks it against the reader's table access.
 
-    ``renewed`` holds the measures that the run listed, and their rows get a new renewal time. A dismissed row gets
-    no text. A proposal that holds a placeholder for a secret gets the edit before save mark.
+    ``renewed`` holds the measures that the run listed, and their rows get a new renewal time. A proposal that
+    holds a placeholder for a secret gets the edit before save mark.
     """
     samples = {
         digest: sample_sql[digest][:STORED_SAMPLE_SQL_CHARS]
@@ -214,28 +191,30 @@ def store_suggestions(
     renewed_at = timezone.now()
     canonical_team_id = resolve_effective_team_id(team_id)
     rows = MetricSuggestion.objects.for_team(canonical_team_id, canonical=True)
+    new_rows = [
+        MetricSuggestion(
+            team_id=canonical_team_id,
+            fingerprint_digest=digest,
+            noise=draft is None,
+            name=draft.name if draft else "",
+            description=draft.description if draft else "",
+            definition=draft.definition if draft else "",
+            merge_key=draft.merge_key if draft else "",
+            draft_model=DRAFT_CACHE_KEY,
+            renewed_at=renewed_at,
+        )
+        for digest, draft in drafted.items()
+    ]
     with transaction.atomic():
         # Two overlapping runs for one team would each clear the list and write their own rows, which leaves the
-        # union of both lists. This lock holds the second run until the first commits, so the later list wins. A
-        # dismissal takes the same lock, so this run reads every dismissal that committed before its writes.
-        _lock_suggestions(canonical_team_id)
-        dismissed = set(rows.filter(dismissed=True).values_list("fingerprint_digest", flat=True))
+        # union of both lists. This lock holds the second run until the first commits, so the later list wins.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                [f"data-catalog-metric-suggestions:{canonical_team_id}"],
+            )
         rows.bulk_create(
-            [
-                MetricSuggestion(
-                    team_id=canonical_team_id,
-                    fingerprint_digest=digest,
-                    noise=draft is None,
-                    name=draft.name if draft else "",
-                    description=draft.description if draft else "",
-                    definition=draft.definition if draft else "",
-                    merge_key=draft.merge_key if draft else "",
-                    draft_model=DRAFT_CACHE_KEY,
-                    renewed_at=renewed_at,
-                )
-                for digest, draft in drafted.items()
-                if digest not in dismissed
-            ],
+            new_rows,
             update_conflicts=True,
             unique_fields=["team", "fingerprint_digest"],
             update_fields=[
@@ -249,7 +228,7 @@ def store_suggestions(
             ],
         )
         rows.filter(proposal__isnull=False).update(proposal=None, edit_before_save=False)
-        changed = list(rows.filter(fingerprint_digest__in=list(samples), dismissed=False))
+        changed = list(rows.filter(fingerprint_digest__in=list(samples)))
         for row in changed:
             if lead := leads.get(row.fingerprint_digest):
                 row.proposal = lead["proposal"]
@@ -266,9 +245,7 @@ def suggested_metrics(team_id: int) -> list[SuggestedMetric]:
         SuggestedMetric(
             id=row_id, proposal=_PROPOSAL_ADAPTER.validate_python(payload), edit_before_save=edit_before_save
         )
-        for row_id, payload, edit_before_save in rows.filter(proposal__isnull=False).values_list(
-            "id", "proposal", "edit_before_save"
-        )
+        for row_id, payload, edit_before_save in rows.values_list("id", "proposal", "edit_before_save")
     ]
     return sorted(suggestions, key=lambda suggestion: proposal_rank(suggestion.proposal))
 
@@ -297,34 +274,13 @@ def metric_suggestions_for_reader(team_id: int, reader: UsageReader) -> list[Sug
     return visible_suggestions(suggestions, measures, reader)
 
 
-def dismiss_suggestion(team_id: int, suggestion_id: UUID, reader: UsageReader) -> bool:
-    """Dismiss each measure of a suggestion that the reader sees. Returns False when the reader sees no such suggestion.
-
-    The flag is on the measures, and a run rewrites no flag. So a later run that merges one of the measures into a
-    proposal does not bring that proposal back. A dismissed row keeps no text from the project's queries.
-    """
-    suggestion = next(
-        (shown for shown in metric_suggestions_for_reader(team_id, reader) if shown.id == suggestion_id), None
-    )
-    if suggestion is None:
-        return False
-    with transaction.atomic():
-        # A run that stores its list in the same moment holds this lock, so it cannot write text after the clear.
-        _lock_suggestions(resolve_effective_team_id(team_id))
-        MetricSuggestion.objects.for_team(team_id).filter(
-            fingerprint_digest__in=suggestion.proposal.fingerprint_digests
-        ).update(dismissed=True, **_CLEARED_ON_DISMISS)
-    return True
-
-
 def delete_expired_suggestions(renewed_before: datetime) -> int:
     """Delete each row of every team that no run renewed since ``renewed_before``. Returns the number of rows deleted.
 
-    A dismissed row stays, so its measure does not come back. A team that left the compute list or withdrew consent
-    gets no more runs, so this delete is the end of its rows.
+    A team that left the compute list or withdrew consent gets no more runs, so this delete is the end of its rows.
     """
     # The cleanup crosses teams on purpose, because a team with no more runs has no step of its own to delete its rows.
-    expired = MetricSuggestion.objects.unscoped().filter(renewed_at__lt=renewed_before, dismissed=False)
+    expired = MetricSuggestion.objects.unscoped().filter(renewed_at__lt=renewed_before)
     deleted = 0
     for _batch in range(_EXPIRY_MAX_BATCHES):
         ids = list(expired.values_list("id", flat=True)[:_EXPIRY_BATCH])

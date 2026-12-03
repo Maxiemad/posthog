@@ -879,6 +879,7 @@ export interface hogFlowEditorLogicActions {
                             config:
                                 | {
                                       experiment_id: number
+                                      holdout?: boolean | undefined
                                   }
                                 | {
                                       arms: [
@@ -1886,6 +1887,7 @@ export interface hogFlowEditorLogicActions {
                             config:
                                 | {
                                       experiment_id: number
+                                      holdout?: boolean | undefined
                                   }
                                 | {
                                       arms: [

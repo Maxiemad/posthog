@@ -82,7 +82,7 @@ return 0
 
 
 class ProjectNotEligible(Exception):
-    """The project's organization is not on the compute list, has not approved AI data processing, or signed a BAA."""
+    """The project's organization is not on the compute list, or has not approved AI data processing."""
 
 
 class ProposedMetricsRunInFlight(Exception):

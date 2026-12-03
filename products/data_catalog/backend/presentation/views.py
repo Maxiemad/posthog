@@ -754,7 +754,7 @@ class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
             202: OpenApiResponse(description="The run started. The list changes when the run finishes."),
             403: OpenApiResponse(
                 description="The user has no query access, or the project can't get proposed metrics: its "
-                "organization is not in the rollout, has not approved AI data processing, or signed a BAA."
+                "organization is not in the rollout, or has not approved AI data processing."
             ),
             404: OpenApiResponse(description="Proposed metrics are not on for you."),
             409: OpenApiResponse(description="A manual run is already in progress for this project."),

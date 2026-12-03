@@ -17,7 +17,6 @@ const SUGGESTIONS: MetricSuggestionListApi = {
             variants: [
                 {
                     id: 'revenue',
-                    edit_before_save: false,
                     proposal: {
                         name: 'purchaseRevenue',
                         description: '',

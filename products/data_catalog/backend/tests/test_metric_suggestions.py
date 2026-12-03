@@ -482,25 +482,6 @@ class TestMetricSuggestionAPI(APIBaseTest):
             for variant in entry["variants"]
         } == expected
 
-    def test_the_list_returns_the_stored_text_and_marks_a_proposal_that_holds_a_secret(self) -> None:
-        self._store(
-            _proposal("customerCheckouts", definition="select count() from events where distinct_id = 'user-one'"),
-            _proposal("webhooksSent", definition="select count() from events where api_key = '__masked_secret_1__'"),
-        )
-
-        with patch(_UI_FLAG, return_value=True):
-            response = self.client.get(self.url)
-
-        assert {
-            entry["name"]: [
-                (variant["proposal"]["definition"], variant["edit_before_save"]) for variant in entry["variants"]
-            ]
-            for entry in response.json()["results"]
-        } == {
-            "customerCheckouts": [("select count() from events where distinct_id = 'user-one'", False)],
-            "webhooksSent": [("select count() from events where api_key = '__masked_secret_1__'", True)],
-        }
-
     @parameterized.expand(
         [
             ("catalog_scope_only", ["data_catalog:read"], status.HTTP_403_FORBIDDEN),

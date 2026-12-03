@@ -26,8 +26,6 @@ export interface SuggestedMetricRow extends ProposedRow {
     variantIndex: number
     /** How many variants the entry has. */
     variants: number
-    /** The run hid a secret in the name, the description or the definition behind a placeholder. */
-    editBeforeSave: boolean
 }
 
 /**
@@ -63,7 +61,6 @@ function variantRow(entry: MetricSuggestionEntryApi, variant: MetricSuggestionAp
         entryName: entry.name,
         variantIndex: index,
         variants: entry.variants.length,
-        editBeforeSave: variant.edit_before_save,
     }
 }
 

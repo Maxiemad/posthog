@@ -24,7 +24,6 @@ def _suggestion(name: str, priority: float) -> SuggestedMetric:
             agents=None,
             priority=priority,
         ),
-        edit_before_save=False,
     )
 
 

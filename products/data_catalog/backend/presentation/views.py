@@ -7,7 +7,6 @@ Thin: validate via the serializer, call the facade, serialize the result. Domain
 from functools import reduce
 from operator import or_
 from typing import Any, cast
-from uuid import UUID
 
 from django.contrib.postgres.search import SearchQuery, SearchRank
 from django.db.models import Q, QuerySet
@@ -709,13 +708,12 @@ class UsageSnapshotViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
 
 
 class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
-    """The project's proposed metrics from the weekly run. A person can start a run now or dismiss a proposal."""
+    """The project's proposed metrics from the weekly run. A person can also start a run now."""
 
     scope_object = "data_catalog"
     # A plain ViewSet maps no actions to scopes by default, so API-key requests would 403 without these.
     scope_object_read_actions = ["list"]
-    scope_object_write_actions = ["refresh", "dismiss"]
-    lookup_value_regex = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    scope_object_write_actions = ["refresh"]
 
     def dangerously_get_required_scopes(self, request: Request, view: APIView) -> list[str] | None:
         # Each suggestion holds text from the project's queries, so the catalog scope alone is not enough.
@@ -795,32 +793,6 @@ class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
         return Response(status=status.HTTP_202_ACCEPTED)
-
-    @extend_schema(
-        parameters=[
-            OpenApiParameter("id", OpenApiTypes.UUID, OpenApiParameter.PATH, description="ID of the suggestion.")
-        ]
-    )
-    @action(
-        detail=True,
-        methods=["POST"],
-        request=None,
-        responses={
-            204: OpenApiResponse(description="The proposal left the list for everyone in the project."),
-            404: OpenApiResponse(
-                description="Proposed metrics are not on for you, or the list you may see holds no such suggestion."
-            ),
-        },
-        required_scopes=["data_catalog:write", "query:read"],
-    )
-    def dismiss(self, request: Request, pk: str, **kwargs) -> Response:
-        """Dismiss a proposed metric for the whole project. A later run does not bring it back."""
-        self._require_enabled(request)
-        reader = api.usage_reader(self.team, cast(User, request.user), self.user_access_control)
-        # A person without query access sees no suggestions, so the list they may see holds none to dismiss.
-        if not self._may_query(request) or not api.dismiss_suggestion(self.team_id, UUID(pk), reader):
-            raise NotFound("This suggested metric is no longer in the list. Reload the list to see the current ones.")
-        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class CatalogViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):

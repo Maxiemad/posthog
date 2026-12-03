@@ -240,16 +240,16 @@ export interface ProposedMetricApi {
 }
 
 export interface MetricSuggestionApi {
-    /** ID of the suggestion. Send it to dismiss the suggestion. */
+    /** ID of the suggestion. */
     id: string
     /** The proposed metric and the places where people use it. */
     proposal: ProposedMetricApi
 }
 
 export interface MetricSuggestionListApi {
-    /** Whether proposed metrics are on for you. When false, results is empty and the refresh and dismiss endpoints return 404. */
+    /** Whether proposed metrics are on for you. When false, results is empty and the refresh endpoint returns 404. */
     enabled: boolean
-    /** The project's proposed metrics from the latest run, best first, without dismissed ones. A proposal is left out when it may read a table or view you can't access. */
+    /** The project's proposed metrics from the latest run, best first. A proposal is left out when it may read a table or view you can't access. */
     results: MetricSuggestionApi[]
 }
 

@@ -8,7 +8,6 @@ import asyncio
 import dataclasses
 from collections.abc import Callable, Iterable, Mapping
 from datetime import timedelta
-from uuid import UUID
 
 from django.conf import settings
 from django.db import connection, transaction
@@ -200,20 +199,13 @@ def store_suggestions(
 
 
 def suggested_metrics(team_id: int) -> list[SuggestedMetric]:
-    """The team's suggestions from the latest run, in list order, before any filter for the reader's access.
-
-    A proposal that merges a dismissed measure stays out, also after a later run stores it again.
-    """
-    rows = MetricSuggestion.objects.for_team(team_id)
-    dismissed = set(rows.filter(dismissed=True).values_list("fingerprint_digest", flat=True))
+    """The team's suggestions from the latest run, in list order, before any filter for the reader's access."""
+    rows = MetricSuggestion.objects.for_team(team_id).filter(proposal__isnull=False)
     suggestions = [
         SuggestedMetric(id=row_id, proposal=_PROPOSAL_ADAPTER.validate_python(payload))
-        for row_id, payload in rows.filter(proposal__isnull=False).values_list("id", "proposal")
+        for row_id, payload in rows.values_list("id", "proposal")
     ]
-    return sorted(
-        (suggestion for suggestion in suggestions if dismissed.isdisjoint(suggestion.proposal.fingerprint_digests)),
-        key=lambda suggestion: proposal_rank(suggestion.proposal),
-    )
+    return sorted(suggestions, key=lambda suggestion: proposal_rank(suggestion.proposal))
 
 
 def proposed_metrics_enabled(user: User, team: Team) -> bool:
@@ -238,23 +230,6 @@ def metric_suggestions_for_reader(team_id: int, reader: UsageReader) -> list[Sug
         .values_list("fingerprint_digest", "sample_sql", "definition")
     ]
     return visible_suggestions(suggestions, measures, reader)
-
-
-def dismiss_suggestion(team_id: int, suggestion_id: UUID, reader: UsageReader) -> bool:
-    """Dismiss each measure of a suggestion that the reader sees. Returns False when the reader sees no such suggestion.
-
-    The flag is on the measures, and a run rewrites no flag. So a later run that merges one of the measures into a
-    proposal does not bring that proposal back.
-    """
-    suggestion = next(
-        (shown for shown in metric_suggestions_for_reader(team_id, reader) if shown.id == suggestion_id), None
-    )
-    if suggestion is None:
-        return False
-    MetricSuggestion.objects.for_team(team_id).filter(
-        fingerprint_digest__in=suggestion.proposal.fingerprint_digests
-    ).update(dismissed=True)
-    return True
 
 
 def _fold_query_log_agents(

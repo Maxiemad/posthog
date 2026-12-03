@@ -669,7 +669,7 @@ class ProposedMetricSerializer(serializers.Serializer):
 
 
 class MetricSuggestionSerializer(serializers.Serializer):
-    id = serializers.UUIDField(help_text="ID of the suggestion. Send it to dismiss the suggestion.")
+    id = serializers.UUIDField(help_text="ID of the suggestion.")
     proposal = ProposedMetricSerializer(help_text="The proposed metric and the places where people use it.")
 
 
@@ -677,13 +677,13 @@ class MetricSuggestionSerializer(serializers.Serializer):
 @extend_schema_serializer(many=False)
 class MetricSuggestionListSerializer(serializers.Serializer):
     enabled = serializers.BooleanField(
-        help_text="Whether proposed metrics are on for you. When false, results is empty and the refresh and "
-        "dismiss endpoints return 404."
+        help_text="Whether proposed metrics are on for you. When false, results is empty and the refresh "
+        "endpoint returns 404."
     )
     results = MetricSuggestionSerializer(
         many=True,
-        help_text="The project's proposed metrics from the latest run, best first, without dismissed ones. A "
-        "proposal is left out when it may read a table or view you can't access.",
+        help_text="The project's proposed metrics from the latest run, best first. A proposal is left out when "
+        "it may read a table or view you can't access.",
     )
 
 

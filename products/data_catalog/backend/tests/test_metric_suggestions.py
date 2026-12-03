@@ -4,7 +4,6 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
-from uuid import uuid4
 
 from posthog.test.base import APIBaseTest, BaseTest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -34,13 +33,12 @@ from products.data_catalog.backend.logic.metric_suggestions import (
     DraftsUnavailable,
     RunHolder,
     SuggestionRun,
-    dismiss_suggestion,
     store_suggestions,
     suggest_metrics_for_team,
     suggested_metrics,
 )
 from products.data_catalog.backend.logic.usage_adjusted import AgentQuery
-from products.data_catalog.backend.logic.usage_snapshots import UsageReader, UsageWindow
+from products.data_catalog.backend.logic.usage_snapshots import UsageWindow
 from products.data_catalog.backend.logic.usage_uncovered import DRAFT_MODEL, HumanShape, ProposalDraft
 from products.data_catalog.backend.models import MetricSuggestion
 from products.data_catalog.backend.temporal.proposed_metrics.types import ProposedMetricsInput
@@ -308,22 +306,6 @@ class TestSuggestMetricsForTeam(BaseTest):
 
         assert (first.skipped, manual.skipped) == (False, True)
 
-    def test_a_dismissed_proposal_stays_out_after_a_later_run_redrafts_and_stores_it_again(self) -> None:
-        shapes = [self._shape(1, REVENUE), self._shape(3, DURATION)]
-        self._run(_Drafter(), shapes)
-        [revenue] = [item for item in suggested_metrics(self.team.id) if item.proposal.name == "paidRevenue"]
-
-        dismissed = dismiss_suggestion(
-            self.team.id, revenue.id, UsageReader(visible_metric_ids=frozenset(), denied_tables=frozenset())
-        )
-        # A new draft model redrafts every measure, so the run rewrites each stored row.
-        with patch.object(metric_suggestions, "DRAFT_MODEL", "an-invented-newer-model"):
-            self._run(_Drafter(), shapes)
-
-        assert dismissed
-        assert MetricSuggestion.objects.for_team(self.team.id).filter(proposal__name="paidRevenue").exists()
-        assert [item.proposal.name for item in suggested_metrics(self.team.id)] == ["proSessionLength"]
-
 
 _SUGGESTIONS = "products.data_catalog.backend.logic.metric_suggestions"
 _UI_FLAG = f"{_SUGGESTIONS}.posthoganalytics.feature_enabled"
@@ -397,7 +379,7 @@ class TestMetricSuggestionAPI(APIBaseTest):
             patch(f"{_SUGGESTIONS}.sync_connect", return_value=self.temporal),
         )
 
-    def test_with_the_flag_off_the_list_says_so_and_the_writes_refuse(self) -> None:
+    def test_with_the_flag_off_the_list_says_so_and_the_refresh_refuses(self) -> None:
         self._store(_proposal("paidRevenue"))
         [suggestion] = suggested_metrics(self.team.id)
         ui_flag, compute_flags, temporal = self._flags(ui=False)
@@ -405,10 +387,9 @@ class TestMetricSuggestionAPI(APIBaseTest):
         with ui_flag, compute_flags, temporal:
             listed = self.client.get(self.url)
             refreshed = self.client.post(f"{self.url}refresh/")
-            dismissed = self.client.post(f"{self.url}{suggestion.id}/dismiss/")
 
         assert listed.json() == {"enabled": False, "results": []}
-        assert (refreshed.status_code, dismissed.status_code) == (status.HTTP_404_NOT_FOUND, status.HTTP_404_NOT_FOUND)
+        assert refreshed.status_code == status.HTTP_404_NOT_FOUND
         assert self.temporal.start_workflow.await_count == 0
         assert [item.id for item in suggested_metrics(self.team.id)] == [suggestion.id]
 
@@ -449,28 +430,20 @@ class TestMetricSuggestionAPI(APIBaseTest):
 
     @parameterized.expand(
         [
-            ("list_without_query_scope", "list", ["data_catalog:read"], status.HTTP_403_FORBIDDEN),
-            ("list_with_query_scope", "list", ["data_catalog:read", "query:read"], status.HTTP_200_OK),
-            ("dismiss_without_query_scope", "dismiss", ["data_catalog:write"], status.HTTP_403_FORBIDDEN),
-            ("dismiss_with_query_scope", "dismiss", ["data_catalog:write", "query:read"], status.HTTP_204_NO_CONTENT),
+            ("catalog_scope_only", ["data_catalog:read"], status.HTTP_403_FORBIDDEN),
+            ("catalog_and_query_scopes", ["data_catalog:read", "query:read"], status.HTTP_200_OK),
         ]
     )
-    def test_a_token_needs_the_query_scope_to_read_or_dismiss_a_suggestion(
-        self, _name: str, action: str, scopes: list[str], expected_status: int
+    def test_a_token_needs_the_query_scope_to_read_the_list(
+        self, _name: str, scopes: list[str], expected_status: int
     ) -> None:
-        self._store(_proposal("paidRevenue"))
-        [suggestion] = suggested_metrics(self.team.id)
         raw_key = generate_random_token_personal()
         PersonalAPIKey.objects.create(label="k", user=self.user, secure_value=hash_key_value(raw_key), scopes=scopes)
         # Without the session, only the token can give access.
         self.client.logout()
 
         with patch(_UI_FLAG, return_value=True):
-            response = (
-                self.client.get(self.url, HTTP_AUTHORIZATION=f"Bearer {raw_key}")
-                if action == "list"
-                else self.client.post(f"{self.url}{suggestion.id}/dismiss/", HTTP_AUTHORIZATION=f"Bearer {raw_key}")
-            )
+            response = self.client.get(self.url, HTTP_AUTHORIZATION=f"Bearer {raw_key}")
 
         assert response.status_code == expected_status, response.content
 
@@ -525,26 +498,11 @@ class TestMetricSuggestionAPI(APIBaseTest):
         assert accepted.args == ("data-catalog-proposed-metrics", ProposedMetricsInput(team_ids=[self.team.id]))
         assert accepted.kwargs["id"] == f"data-catalog-proposed-metrics-team-{self.team.id}"
 
-    def test_a_person_without_query_access_sees_no_suggestions_and_dismisses_none(self) -> None:
+    def test_a_person_without_query_access_sees_no_suggestions(self) -> None:
         self._store(_proposal("paidRevenue"))
-        [suggestion] = suggested_metrics(self.team.id)
         self._deny_query_access()
 
         with patch(_UI_FLAG, return_value=True):
             listed = self.client.get(self.url)
-            dismissed = self.client.post(f"{self.url}{suggestion.id}/dismiss/")
 
-        assert (listed.json(), dismissed.status_code) == ({"enabled": True, "results": []}, status.HTTP_404_NOT_FOUND)
-        assert [item.id for item in suggested_metrics(self.team.id)] == [suggestion.id]
-
-    def test_dismiss_takes_the_suggestion_out_of_the_list(self) -> None:
-        self._store(_proposal("paidRevenue"), _proposal("proSessionLength"))
-
-        with patch(_UI_FLAG, return_value=True):
-            revenue, duration = self.client.get(self.url).json()["results"]
-            dismissed = self.client.post(f"{self.url}{revenue['id']}/dismiss/")
-            unknown = self.client.post(f"{self.url}{uuid4()}/dismiss/")
-            remaining = self.client.get(self.url).json()["results"]
-
-        assert (dismissed.status_code, unknown.status_code) == (status.HTTP_204_NO_CONTENT, status.HTTP_404_NOT_FOUND)
-        assert [item["id"] for item in remaining] == [duration["id"]]
+        assert listed.json() == {"enabled": True, "results": []}

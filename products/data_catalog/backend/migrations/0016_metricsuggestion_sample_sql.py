@@ -11,15 +11,6 @@ class Migration(migrations.Migration):
     operations = [
         migrations.AddField(
             model_name="metricsuggestion",
-            name="dismissed",
-            field=models.BooleanField(
-                db_default=False,
-                default=False,
-                help_text="A person dismissed a proposal that merges this measure, so the list hides it.",
-            ),
-        ),
-        migrations.AddField(
-            model_name="metricsuggestion",
             name="sample_sql",
             field=models.TextField(
                 blank=True,

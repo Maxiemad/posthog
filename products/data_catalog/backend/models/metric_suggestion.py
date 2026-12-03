@@ -39,11 +39,6 @@ class MetricSuggestion(TeamScopedRootMixin, UUIDModel):
         help_text="An example query of the measure from the latest run that proposed it, cut to the stored length. "
         "A read of the list checks it against the reader's table access.",
     )
-    dismissed = models.BooleanField(
-        default=False,
-        db_default=False,
-        help_text="A person dismissed a proposal that merges this measure, so the list hides it.",
-    )
 
     class Meta:
         constraints = [

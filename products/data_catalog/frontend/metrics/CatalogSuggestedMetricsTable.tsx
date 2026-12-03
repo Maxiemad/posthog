@@ -1,7 +1,7 @@
 import { useActions, useValues } from 'kea'
 import { useCallback, useMemo, useState } from 'react'
 
-import { IconChevronRight, IconX } from '@posthog/icons'
+import { IconChevronRight } from '@posthog/icons'
 import {
     Badge,
     Button,
@@ -22,7 +22,6 @@ import { pluralize } from 'lib/utils/strings'
 import { newMetricUrl } from '../common'
 import { QuillMetricCodeBlock } from '../components/QuillMetricCodeBlock'
 import { GovernanceColumnHeader } from '../governance/GovernanceColumnHeader'
-import { metricSuggestionsLogic } from '../metricSuggestionsLogic'
 import { complexityLabel, proposedRowPrefill } from '../proposedRows'
 import { hasSources, proposedUsageSummary, proposedUsageTotals } from '../proposedSources'
 import { SuggestedMetricRow, catalogSuggestedMetricsLogic } from './catalogSuggestedMetricsLogic'
@@ -127,27 +126,6 @@ function ProposedMetricUsage({ row, expanded }: { row: SuggestedMetricRow; expan
     )
 }
 
-function DismissButton({ row }: { row: SuggestedMetricRow }): JSX.Element {
-    const { dismissingId } = useValues(metricSuggestionsLogic)
-    const { dismissSuggestion } = useActions(metricSuggestionsLogic)
-    return (
-        <Button
-            size="icon-sm"
-            aria-label={`Dismiss ${row.name}`}
-            tooltip="Dismiss for everyone in this project"
-            loading={dismissingId === row.suggestionId}
-            disabledReason={
-                dismissingId && dismissingId !== row.suggestionId ? 'Another suggestion is being dismissed' : null
-            }
-            onClick={() => dismissSuggestion(row.suggestionId)}
-            className="text-muted-foreground"
-            data-attr="data-catalog-suggested-metric-dismiss"
-        >
-            <IconX />
-        </Button>
-    )
-}
-
 function proposedColumns(expandedKeys: Set<string>): DataTableProps<SuggestedMetricRow, unknown>['columns'] {
     return [
         {
@@ -197,13 +175,6 @@ function proposedColumns(expandedKeys: Set<string>): DataTableProps<SuggestedMet
                     {complexityLabel(row.original.complexity)}
                 </Text>
             ),
-        },
-        {
-            id: 'dismiss',
-            header: '',
-            enableSorting: false,
-            meta: { align: 'right' },
-            cell: ({ row }) => <DismissButton row={row.original} />,
         },
     ]
 }

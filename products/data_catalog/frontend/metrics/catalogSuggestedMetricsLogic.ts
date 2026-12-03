@@ -21,8 +21,6 @@ const SUGGESTED_METRIC_VARIANTS_OPENED_EVENT = 'data catalog suggested metric va
 
 /** One variant of an entry. The first variant of each entry always has a row, and the others have one while the entry is open. */
 export interface SuggestedMetricRow extends ProposedRow {
-    /** The stored suggestion that dismiss acts on. */
-    suggestionId: string
     entryName: string
     /** 0 for the first variant, which is the most used one. */
     variantIndex: number
@@ -62,7 +60,6 @@ function variantRow(entry: MetricSuggestionEntryApi, variant: MetricSuggestionAp
     return {
         ...proposalRow(variant.proposal),
         key: variant.id,
-        suggestionId: variant.id,
         entryName: entry.name,
         variantIndex: index,
         variants: entry.variants.length,
@@ -241,7 +238,6 @@ export const catalogSuggestedMetricsLogic = kea<catalogSuggestedMetricsLogicType
                 page: number
             ): SuggestedMetricsPage => {
                 const pageCount = pageCountFor(visibleEntries.length, CATALOG_LAYER_PAGE_SIZE)
-                // A dismiss can empty the last page, and the person then sees the page before it.
                 const currentPage = Math.min(page, pageCount)
                 const entries = itemsOnPage(
                     sortedEntries(visibleEntries, sorting),
@@ -285,8 +281,8 @@ export const catalogSuggestedMetricsLogic = kea<catalogSuggestedMetricsLogicType
         setFilters: () => actions.reportSuggestionsShown(),
         setChecksFilter: () => actions.reportSuggestionsShown(),
         reportSuggestionsShown: () => {
-            // The list can load again after a dismiss fails. One report for each visit keeps the count equal to the
-            // visits. A visit that shows no suggestion, because the search or a filter hides each one, gets no report.
+            // Each change to the search or a filter calls this too. One report for each visit keeps the count equal to
+            // the visits. A visit that shows no suggestion, because the search or a filter hides each one, gets no report.
             if (cache.shownReported || values.visibleEntries.length === 0) {
                 return
             }

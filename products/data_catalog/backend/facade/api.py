@@ -39,7 +39,6 @@ from ..logic.metric_suggestions import (
     ProjectNotEligible,
     ProposedMetricsCooldown,
     ProposedMetricsRunInFlight,
-    dismiss_suggestion,
     proposed_metrics_enabled,
     start_proposed_metrics_run,
 )

@@ -794,35 +794,6 @@ class MetricSuggestionViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
             )
         return Response(status=status.HTTP_202_ACCEPTED)
 
-    @extend_schema(
-        parameters=[
-            OpenApiParameter("id", OpenApiTypes.UUID, OpenApiParameter.PATH, description="ID of the suggestion.")
-        ]
-    )
-    @action(
-        detail=True,
-        methods=["POST"],
-        request=None,
-        responses={
-            204: OpenApiResponse(
-                description="The variant left the list for everyone in the project. The other variants of its entry "
-                "stay."
-            ),
-            404: OpenApiResponse(
-                description="Proposed metrics are not on for you, or the list you may see holds no such suggestion."
-            ),
-        },
-        required_scopes=["data_catalog:write", "query:read"],
-    )
-    def dismiss(self, request: Request, pk: str, **kwargs) -> Response:
-        """Dismiss one variant of a proposed metric for the whole project. A later run does not bring it back."""
-        self._require_enabled(request)
-        reader = api.usage_reader(self.team, cast(User, request.user), self.user_access_control)
-        # A person without query access sees no suggestions, so the list they may see holds none to dismiss.
-        if not self._may_query(request) or not api.dismiss_suggestion(self.team_id, UUID(pk), reader):
-            raise NotFound("This suggested metric is no longer in the list. Reload the list to see the current ones.")
-        return Response(status=status.HTTP_204_NO_CONTENT)
-
 
 class CatalogViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
     scope_object = "data_catalog"

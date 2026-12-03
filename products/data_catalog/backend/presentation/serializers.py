@@ -680,8 +680,7 @@ class MetricSuggestionEntrySerializer(serializers.Serializer):
     )
     variants = MetricSuggestionSerializer(
         many=True,
-        help_text="The proposals with this name, most used first. Each variant has its own definition and its own "
-        "id, so a dismiss removes one variant.",
+        help_text="The proposals with this name, most used first. Each variant has its own definition.",
     )
 
 
@@ -694,8 +693,8 @@ class MetricSuggestionListSerializer(serializers.Serializer):
     )
     results = MetricSuggestionEntrySerializer(
         many=True,
-        help_text="The project's proposed metrics from the latest run, one entry per name, best first, without "
-        "dismissed ones. A proposal is left out when it may read a table or view you can't access.",
+        help_text="The project's proposed metrics from the latest run, one entry per name, best first. "
+        "A proposal is left out when it may read a table or view you can't access.",
     )
 
 

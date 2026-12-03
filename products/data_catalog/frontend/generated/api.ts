@@ -236,24 +236,6 @@ export const dataCatalogMetricSuggestionsList = async (
     })
 }
 
-export const getDataCatalogMetricSuggestionsDismissCreateUrl = (projectId: string, id: string) => {
-    return `/api/projects/${projectId}/data_catalog/metric_suggestions/${id}/dismiss/`
-}
-
-/**
- * Dismiss one variant of a proposed metric for the whole project. A later run does not bring it back.
- */
-export const dataCatalogMetricSuggestionsDismissCreate = async (
-    projectId: string,
-    id: string,
-    options?: RequestInit
-): Promise<void> => {
-    return apiMutator<void>(getDataCatalogMetricSuggestionsDismissCreateUrl(projectId, id), {
-        ...options,
-        method: 'POST',
-    })
-}
-
 export const getDataCatalogMetricSuggestionsRefreshCreateUrl = (projectId: string) => {
     return `/api/projects/${projectId}/data_catalog/metric_suggestions/refresh/`
 }

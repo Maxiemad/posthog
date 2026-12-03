@@ -1,7 +1,7 @@
 """Group the proposed metrics list by name, so that the list shows each metric name once.
 
 A run can draft several definitions for one measure under one name. Each definition stays a variant of the entry,
-because dismiss acts on the stored row of one definition.
+so that a person can compare the definitions and save the right one.
 """
 
 from collections.abc import Iterable

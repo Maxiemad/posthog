@@ -130,12 +130,7 @@ describe('catalogSuggestedMetricsLogic', () => {
         logic.mount()
         await expectLogic(metricSuggestionsLogic).toFinishAllListeners()
         const rows = (): [string, number, number, boolean][] =>
-            logic.values.suggestedPage.rows.map((row) => [
-                row.suggestionId,
-                row.variantIndex,
-                row.variants,
-                row.editBeforeSave,
-            ])
+            logic.values.suggestedPage.rows.map((row) => [row.key, row.variantIndex, row.variants, row.editBeforeSave])
         expect(rows()).toEqual([
             ['purchaseRevenue-0', 0, 3, false],
             ['trialStarts-0', 0, 1, false],
@@ -176,7 +171,7 @@ describe('catalogSuggestedMetricsLogic', () => {
         logic.actions.toggleVariants('purchaseRevenue')
 
         expect(logic.values.suggestedPage).toMatchObject({ total: 6, currentPage: 1, pageCount: 2 })
-        expect(logic.values.suggestedPage.rows.map((row) => row.suggestionId)).toEqual([
+        expect(logic.values.suggestedPage.rows.map((row) => row.key)).toEqual([
             'purchaseRevenue-0',
             'purchaseRevenue-1',
             'purchaseRevenue-2',
@@ -188,6 +183,6 @@ describe('catalogSuggestedMetricsLogic', () => {
 
         logic.actions.setPage(2)
 
-        expect(logic.values.suggestedPage.rows.map((row) => row.suggestionId)).toEqual(['invitesSent-0'])
+        expect(logic.values.suggestedPage.rows.map((row) => row.key)).toEqual(['invitesSent-0'])
     })
 })

@@ -71,7 +71,7 @@ function ProposedMetricName({ row, expanded }: { row: SuggestedMetricRow; expand
                     size="inline"
                     nativeButton={false}
                     render={<LinkPrimitive to={newMetricUrl(proposedRowPrefill(row))} />}
-                    className="min-w-0 font-semibold"
+                    className="min-w-0 font-medium"
                     data-attr="data-catalog-governance-proposed-metric-link"
                 >
                     <span className={expanded ? 'text-start break-words whitespace-normal' : 'truncate'}>
@@ -111,7 +111,12 @@ function ProposedMetricName({ row, expanded }: { row: SuggestedMetricRow; expand
 function ProposedMetricUsage({ row, expanded }: { row: SuggestedMetricRow; expanded: boolean }): JSX.Element {
     return (
         <div className="flex w-48 flex-col items-start py-1 @3xl:w-80 @5xl:w-md">
-            <Text size="sm" className={cn('block max-w-full', !expanded && 'truncate')} render={<span />}>
+            <Text
+                size="xs"
+                variant="muted"
+                className={cn('block max-w-full', !expanded && 'truncate')}
+                render={<span />}
+            >
                 {proposedUsageSummary(row)}
             </Text>
             {expanded && (
@@ -136,7 +141,7 @@ function proposedColumns(expandedKeys: Set<string>): DataTableProps<SuggestedMet
                 <IconChevronRight
                     aria-hidden
                     className={cn(
-                        'mt-2 size-3 text-muted-foreground motion-safe:transition-transform',
+                        'mt-1.5 size-3 text-muted-foreground motion-safe:transition-transform',
                         expandedKeys.has(row.original.key) && 'rotate-90'
                     )}
                 />
@@ -171,7 +176,7 @@ function proposedColumns(expandedKeys: Set<string>): DataTableProps<SuggestedMet
             ),
             sortDescFirst: true,
             cell: ({ row }) => (
-                <Text size="sm" className="block py-1 whitespace-nowrap" render={<span />}>
+                <Text size="xs" variant="muted" className="block py-1 whitespace-nowrap" render={<span />}>
                     {complexityLabel(row.original.complexity)}
                 </Text>
             ),

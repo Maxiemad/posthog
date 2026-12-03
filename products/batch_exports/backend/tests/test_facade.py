@@ -1,6 +1,9 @@
 import json
 import uuid
+import asyncio
 import datetime as dt
+from collections.abc import AsyncIterator
+from types import SimpleNamespace
 
 import pytest
 from unittest import mock
@@ -9,7 +12,8 @@ from django.test import override_settings
 
 import temporalio.service
 from asgiref.sync import async_to_sync
-from temporalio.client import Client
+from temporalio.client import Client, WorkflowExecutionStatus, WorkflowFailureError
+from temporalio.exceptions import CancelledError
 
 from posthog.hogql.property_access_types import RestrictedProperty
 
@@ -28,7 +32,6 @@ from products.batch_exports.backend.models.batch_export import (
     BatchExportDestination,
     BatchExportRun,
 )
-from products.batch_exports.backend.service import BatchExportServiceScheduleNotFound
 from products.event_definitions.backend.models import PropertyDefinition
 
 pytestmark = [pytest.mark.django_db]
@@ -443,23 +446,89 @@ def test_pause_unpause_and_delete_refuse_another_teams_or_a_deleted_export(team,
     assert (export.paused, export.deleted) == (True, scope == "deleted")
 
 
-def test_deleting_team_batch_exports_continues_past_a_missing_schedule(team):
-    first = _create_export(team, name="first")
-    second = _create_export(team, name="second")
-    destination_ids = list(BatchExport.objects.filter(id__in=[first, second]).values_list("destination_id", flat=True))
+@pytest.mark.parametrize(("schedule_missing", "times_out"), [(False, False), (True, False), (False, True)])
+def test_deleting_team_batch_exports_waits_for_active_workflows(
+    team: Team, schedule_missing: bool, times_out: bool
+) -> None:
+    export_id = _create_export(team)
+    export = BatchExport.objects.get(id=export_id)
+    backfill = BatchExportBackfill.objects.create(
+        team=team, batch_export=export, status=BatchExportBackfill.Status.RUNNING
+    )
+    run = BatchExportRun.objects.create(
+        batch_export=export, status=BatchExportRun.Status.STARTING, data_interval_end=IN_WINDOW
+    )
+    scheduled_workflow_id = f"{export_id}-{WINDOW_END:%Y-%m-%dT%H:%M:%S}Z"
+    active = {backfill.workflow_id, run.workflow_id, scheduled_workflow_id}
+    cancellation_requests: set[str] = set()
+    schedule_exists = not schedule_missing
+    deadline: asyncio.Timeout | None = None
+    timeout_seconds = 12.5
 
-    def delete_schedule(_temporal, schedule_id):
-        if schedule_id == str(first):
-            raise BatchExportServiceScheduleNotFound(schedule_id)
+    def cancellation_timeout(seconds: float) -> asyncio.Timeout:
+        nonlocal deadline
+        assert seconds == timeout_seconds
+        deadline = asyncio.timeout(None)
+        return deadline
 
+    async def delete_schedule() -> None:
+        nonlocal schedule_exists
+        if not schedule_exists:
+            raise temporalio.service.RPCError("schedule not found", temporalio.service.RPCStatusCode.NOT_FOUND, b"")
+        schedule_exists = False
+
+    async def list_workflows(*, query: str) -> AsyncIterator[SimpleNamespace]:
+        if f'TemporalScheduledById = "{export_id}"' in query:
+            assert backfill.workflow_id not in active
+            yield SimpleNamespace(id=scheduled_workflow_id)
+
+    def get_workflow_handle(workflow_id: str, *, run_id: str | None = None) -> SimpleNamespace:
+        execution_id = f"{workflow_id}-execution"
+
+        async def describe() -> SimpleNamespace:
+            return SimpleNamespace(status=WorkflowExecutionStatus.RUNNING, run_id=execution_id)
+
+        async def cancel() -> None:
+            assert not schedule_exists
+            assert workflow_id in active
+            assert run_id == execution_id
+            cancellation_requests.add(workflow_id)
+
+        async def result() -> None:
+            assert workflow_id in cancellation_requests
+            assert await BatchExportRun.objects.filter(id=run.id).aexists()
+            assert await BatchExportBackfill.objects.filter(id=backfill.id).aexists()
+            if times_out and workflow_id == scheduled_workflow_id:
+                assert deadline is not None
+                deadline.reschedule(asyncio.get_running_loop().time())
+                await asyncio.Event().wait()
+            active.remove(workflow_id)
+            raise WorkflowFailureError(cause=CancelledError())
+
+        return SimpleNamespace(describe=describe, cancel=cancel, result=result)
+
+    temporal = SimpleNamespace(
+        get_schedule_handle=lambda _: SimpleNamespace(delete=delete_schedule),
+        list_workflows=list_workflows,
+        get_workflow_handle=get_workflow_handle,
+    )
     with (
-        mock.patch("products.batch_exports.backend.facade.api._get_temporal_client"),
-        mock.patch("products.batch_exports.backend.service.batch_export_delete_schedule", side_effect=delete_schedule),
+        mock.patch("products.batch_exports.backend.facade.api._get_temporal_client", return_value=temporal),
+        mock.patch(
+            "products.batch_exports.backend.logic.team_deletion.timeout",
+            side_effect=cancellation_timeout,
+        ),
     ):
-        api.delete_batch_exports_for_teams([team.pk])
+        api.delete_batch_exports_for_teams([team.pk], cancellation_timeout_seconds=timeout_seconds)
 
-    assert not BatchExport.objects.filter(id__in=[first, second]).exists()
-    assert not BatchExportDestination.objects.filter(id__in=destination_ids).exists()
+    assert not schedule_exists
+    assert scheduled_workflow_id in cancellation_requests
+    assert not BatchExport.objects.filter(id=export_id).exists()
+    assert not BatchExportDestination.objects.filter(id=export.destination_id).exists()
+    assert not BatchExportRun.objects.filter(id=run.id).exists()
+    assert not BatchExportBackfill.objects.filter(id=backfill.id).exists()
+    if not times_out:
+        assert not active
 
 
 def test_workflows_backfill_export_is_a_paused_hourly_events_export_for_the_hog_function(team, organization):

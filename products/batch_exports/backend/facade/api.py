@@ -129,6 +129,8 @@ FAILED_BACKFILL_STATUSES = frozenset(
 # An on-demand export has no name of its own, so a failure list labels it generically.
 ON_DEMAND_EXPORT_NAME = "On-demand batch export"
 
+DEFAULT_CANCELLATION_TIMEOUT_SECONDS = 60
+
 
 class MultipleBatchExportsError(Exception):
     """Raised when a lookup that expects at most one batch export matches several."""
@@ -360,25 +362,50 @@ def get_teams_with_active_batch_exports() -> list[contracts.TeamTotal]:
     return [contracts.TeamTotal(team_id=row["team_id"], total=row["total"]) for row in rows]
 
 
-def delete_batch_exports_for_teams(team_ids: Sequence[int]) -> None:
-    """Delete the batch exports of deleted teams, and the Temporal schedules behind them.
+def delete_batch_exports_for_teams(
+    team_ids: Sequence[int], *, cancellation_timeout_seconds: float = DEFAULT_CANCELLATION_TIMEOUT_SECONDS
+) -> None:
+    """Delete the batch exports of deleted teams.
 
-    A CASCADE delete of the team would leave the schedules running, so each export is
-    deleted with its destination and its schedule together.
+    Deleting a batch export involves: deleting the schedule from Temporal,
+    cancelling any active runs, and removing all database rows that reference
+    the batch export.
+
+    A CASCADE delete in the database would leave the stuff in Temporal alive,
+    so we have to clean that up separately.
+
+    Cancellation of any active runs is a best-effort: We cannot wait forever for
+    cancellation to be delivered.
     """
+    from products.batch_exports.backend.logic.team_deletion import (  # noqa: PLC0415 - keeps Temporal off the startup path
+        cancel_batch_export_workflows,
+    )
+
     service = _service()
     temporal = _get_temporal_client()
 
     for batch_export in BatchExport.objects.filter(team_id__in=team_ids, deleted=False):
         schedule_id = batch_export.id
 
-        batch_export.delete()
-        batch_export.destination.delete()
-
         try:
             service.batch_export_delete_schedule(temporal, str(schedule_id))
         except service.BatchExportServiceScheduleNotFound as e:
             logger.warning("Schedule not found during team deletion", schedule_id=e.schedule_id)
+
+        try:
+            cancel_batch_export_workflows(
+                temporal, batch_export, cancellation_timeout_seconds=cancellation_timeout_seconds
+            )
+        except TimeoutError:
+            logger.warning(
+                "Timed out waiting for batch export workflows to close during team deletion",
+                batch_export_id=batch_export.id,
+                team_id=batch_export.team_id,
+                cancellation_timeout_seconds=cancellation_timeout_seconds,
+            )
+
+        batch_export.delete()
+        batch_export.destination.delete()
 
 
 def get_batch_export_by_name(team_id: int, name: str, destination_type: str) -> contracts.BatchExportDetail | None:

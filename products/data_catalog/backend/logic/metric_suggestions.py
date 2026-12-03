@@ -16,7 +16,6 @@ from django.utils import timezone
 import structlog
 import posthoganalytics
 from pydantic import TypeAdapter
-from rest_framework.exceptions import ValidationError
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
@@ -32,7 +31,7 @@ from ..facade.contracts import ProposedMetric, SuggestedMetric, UncoveredGroup
 from ..facade.enums import PROPOSED_METRICS_UI_FLAG_KEY
 from ..models import MetricSuggestion
 from .agent_query_log import fetch_agent_runs, scout_client_names
-from .literal_masking import MASKING_VERSION, LiteralMasker, holds_placeholder
+from .credential_redaction import holds_credential, redact_credentials
 from .metric_fingerprint import CatalogIndex
 from .proposed_metrics_gate import project_is_eligible, team_may_compute
 from .query_format import readable_sql
@@ -48,16 +47,12 @@ from .usage_uncovered import (
     fold_human_shapes,
     proposed_metrics_for,
 )
-from .validation import table_names_as_written
 
 logger = structlog.get_logger(__name__)
 
 # The limit of one attempt of the team step. Sized to the page cap of human query shapes, which the step parses one
 # by one, plus the drafts. The project's run reservation lasts this long, so it outlives the attempt that holds it.
 TEAM_RUN_TIMEOUT = timedelta(hours=2)
-# The draft_model column of a stored draft. It names the masking version too, so a masker that masks more drafts each
-# measure again instead of reusing text that an older masker let through.
-DRAFT_CACHE_KEY = f"{DRAFT_MODEL}+masking-{MASKING_VERSION}"
 # Each run folds the project's query log and can spend model calls.
 MANUAL_RUN_COOLDOWN = timedelta(hours=1)
 # A row holds text from the project's queries, so it lives this long after the last run that listed its measure.
@@ -65,6 +60,10 @@ SUGGESTION_LIFETIME = timedelta(days=30)
 # One delete takes at most a batch, and one cleanup at most this many batches. A row left over waits for the next run.
 _EXPIRY_BATCH = 1000
 _EXPIRY_MAX_BATCHES = 100
+
+_CREDENTIAL_RULE = (
+    'Also call a measure noise ("keep": false) when it depends on the value of a password, a key or a token.'
+)
 
 _PROPOSAL_ADAPTER = TypeAdapter(ProposedMetric)
 
@@ -138,12 +137,10 @@ class SuggestionRun:
 def stored_drafts(team_id: int, digests: Iterable[str]) -> dict[str, ProposalDraft | None]:
     """The stored draft of each measure, or None for a measure the drafter called noise.
 
-    A draft from another model or another masking version is not reused, so such a change redrafts every measure once.
-    A draft that holds a placeholder is not reused either: each run numbers its placeholders afresh, so the stored
-    placeholder can stand for another secret in this run.
+    A draft from another model is not reused, so a change of the draft model redrafts every measure once.
     """
     rows = MetricSuggestion.objects.for_team(team_id).filter(
-        fingerprint_digest__in=list(digests), draft_model=DRAFT_CACHE_KEY
+        fingerprint_digest__in=list(digests), draft_model=DRAFT_MODEL
     )
     return {
         row.fingerprint_digest: None
@@ -152,7 +149,6 @@ def stored_drafts(team_id: int, digests: Iterable[str]) -> dict[str, ProposalDra
             name=row.name, description=row.description, definition=row.definition, merge_key=row.merge_key
         )
         for row in rows
-        if row.noise or not any(holds_placeholder(text) for text in (row.name, row.description, row.definition))
     }
 
 
@@ -168,25 +164,13 @@ def store_suggestions(
 
     A reader sees the whole old list or the whole new list. A row from an earlier run keeps its draft for reuse.
     ``sample_sql`` holds an example query of each measure. Each measure of a proposal stores it, because a read of
-    the list checks it against the reader's table access.
-
-    ``renewed`` holds the measures that the run listed, and their rows get a new renewal time. A proposal that
-    holds a placeholder for a secret gets the edit before save mark.
+    the list checks it against the reader's table access. ``renewed`` holds the measures that the run listed, and
+    their rows get a new renewal time.
     """
     samples = {
         digest: sample_sql[digest][:STORED_SAMPLE_SQL_CHARS]
         for proposal in proposals
         for digest in proposal.fingerprint_digests
-    }
-    # The first measure of a proposal ranks highest of its measures, so its row holds the proposal.
-    leads = {
-        proposal.fingerprint_digests[0]: {
-            "proposal": _PROPOSAL_ADAPTER.dump_python(proposal, mode="json"),
-            "edit_before_save": any(
-                holds_placeholder(text) for text in (proposal.name, proposal.description, proposal.definition)
-            ),
-        }
-        for proposal in proposals
     }
     renewed_at = timezone.now()
     canonical_team_id = resolve_effective_team_id(team_id)
@@ -200,7 +184,7 @@ def store_suggestions(
             description=draft.description if draft else "",
             definition=draft.definition if draft else "",
             merge_key=draft.merge_key if draft else "",
-            draft_model=DRAFT_CACHE_KEY,
+            draft_model=DRAFT_MODEL,
             renewed_at=renewed_at,
         )
         for digest, draft in drafted.items()
@@ -227,14 +211,15 @@ def store_suggestions(
                 "renewed_at",
             ],
         )
-        rows.filter(proposal__isnull=False).update(proposal=None, edit_before_save=False)
+        rows.filter(proposal__isnull=False).update(proposal=None)
+        # The first measure of a proposal ranks highest of its measures, so its row holds the proposal.
+        leads = {proposal.fingerprint_digests[0]: proposal for proposal in proposals}
         changed = list(rows.filter(fingerprint_digest__in=list(samples)))
         for row in changed:
             if lead := leads.get(row.fingerprint_digest):
-                row.proposal = lead["proposal"]
-                row.edit_before_save = lead["edit_before_save"]
+                row.proposal = _PROPOSAL_ADAPTER.dump_python(lead, mode="json")
             row.sample_sql = samples[row.fingerprint_digest]
-        rows.bulk_update(changed, ["proposal", "edit_before_save", "sample_sql"])
+        rows.bulk_update(changed, ["proposal", "sample_sql"])
         rows.filter(fingerprint_digest__in=list(renewed)).update(renewed_at=renewed_at)
 
 
@@ -242,10 +227,8 @@ def suggested_metrics(team_id: int) -> list[SuggestedMetric]:
     """The team's suggestions from the latest run, in list order, before any filter for the reader's access."""
     rows = MetricSuggestion.objects.for_team(team_id).filter(proposal__isnull=False)
     suggestions = [
-        SuggestedMetric(
-            id=row_id, proposal=_PROPOSAL_ADAPTER.validate_python(payload), edit_before_save=edit_before_save
-        )
-        for row_id, payload, edit_before_save in rows.values_list("id", "proposal", "edit_before_save")
+        SuggestedMetric(id=row_id, proposal=_PROPOSAL_ADAPTER.validate_python(payload))
+        for row_id, payload in rows.values_list("id", "proposal")
     ]
     return sorted(suggestions, key=lambda suggestion: proposal_rank(suggestion.proposal))
 
@@ -305,27 +288,20 @@ def _fold_query_log_agents(
     return folder.groups(CatalogIndex.for_team(team))
 
 
-def _same_tables(sql: str, masked_sql: str) -> bool:
-    try:
-        return table_names_as_written({"query": sql}, keep_table_functions=True) == table_names_as_written(
-            {"query": masked_sql}, keep_table_functions=True
-        )
-    except ValidationError:
-        return False
+def _redacted(group: UncoveredGroup) -> UncoveredGroup:
+    return dataclasses.replace(
+        group, sample_sql=redact_credentials(group.sample_sql), measure=redact_credentials(group.measure)
+    )
 
 
-def _masked_candidates(masker: LiteralMasker, groups: list[UncoveredGroup]) -> list[UncoveredGroup]:
-    """The groups with their secrets masked. A group whose query does not parse cannot be masked, so it is left out.
-
-    A read checks the stored query's tables against the reader's denied tables. So a group whose masked query names
-    other tables than its query, such as a table name with a secret's shape, is left out too.
-    """
-    queries = masker.mask_queries([group.sample_sql for group in groups])
-    return [
-        dataclasses.replace(group, sample_sql=sql, measure=masker.mask_text(group.measure))
-        for group, sql in zip(groups, queries, strict=True)
-        if sql is not None and _same_tables(group.sample_sql, sql)
-    ]
+def _without_credentials(drafts: Mapping[str, ProposalDraft | None]) -> dict[str, ProposalDraft | None]:
+    """A draft that holds a credential or the marker of one becomes noise, because no metric can use it."""
+    return {
+        digest: None
+        if draft and any(holds_credential(text) for text in (draft.name, draft.description, draft.definition))
+        else draft
+        for digest, draft in drafts.items()
+    }
 
 
 def _readable(drafts: Mapping[str, ProposalDraft | None]) -> dict[str, ProposalDraft | None]:
@@ -355,24 +331,14 @@ async def _suggest_metrics_for_team(
     )
     heartbeat()
 
-    listed = draft_candidates(groups)
+    candidates = [_redacted(group) for group in draft_candidates(groups)]
     stored = await database_sync_to_async(stored_drafts, thread_sensitive=False)(
-        team_id, [group.fingerprint_digest for group in listed]
+        team_id, [group.fingerprint_digest for group in candidates]
     )
     # The fold can take long. A team whose organization withdrew consent in that time gets no model call and no write.
     if not await database_sync_to_async(team_may_compute, thread_sensitive=False)(team_id):
         logger.info("data_catalog_proposed_metrics_team_skipped_before_drafts", team_id=team_id)
         return SuggestionRun(skipped=True)
-    masker = LiteralMasker()
-    candidates = await asyncio.to_thread(_masked_candidates, masker, listed)
-    # A draft stored by an earlier run can hold a value that this run knows as a secret, so its measure is drafted again.
-    stored = {
-        digest: draft
-        for digest, draft in stored.items()
-        if draft is None
-        or not any(masker.holds_known_secret(text) for text in (draft.name, draft.description, draft.definition))
-    }
-    heartbeat()
 
     async def may_continue() -> bool:
         return await database_sync_to_async(team_may_compute, thread_sensitive=False)(team_id)
@@ -391,7 +357,7 @@ async def _suggest_metrics_for_team(
             stored=stored,
             heartbeat=heartbeat,
             may_continue=may_continue,
-            masker=masker,
+            extra_rule=_CREDENTIAL_RULE,
         )
     # A round stops when consent goes away. It can also hold no draft, so this check runs first, and the team is
     # skipped instead of raising DraftsUnavailable.
@@ -403,7 +369,8 @@ async def _suggest_metrics_for_team(
         raise DraftsUnavailable(f"All {drafted.failed} draft calls failed, and no measure has a stored draft.")
 
     new_drafts = await asyncio.to_thread(
-        _readable, {digest: draft for digest, draft in drafted.drafts.items() if digest not in stored}
+        _readable,
+        _without_credentials({digest: draft for digest, draft in drafted.drafts.items() if digest not in stored}),
     )
     heartbeat()
     drafts = {**drafted.drafts, **new_drafts}

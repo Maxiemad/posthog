@@ -199,15 +199,10 @@ class ProposedMetric:
 
 @dataclass(frozen=True)
 class SuggestedMetric:
-    """One entry of the proposed metrics list. ``id`` names the stored row that holds the proposal.
-
-    ``edit_before_save`` is True when the proposal holds a placeholder for a secret, so a person must replace it
-    before they save the metric.
-    """
+    """One entry of the proposed metrics list. ``id`` names the stored row that holds the proposal."""
 
     id: UUID
     proposal: ProposedMetric
-    edit_before_save: bool
 
 
 @dataclass(frozen=True)

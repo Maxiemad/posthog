@@ -12,8 +12,8 @@ class MetricSuggestion(TeamScopedRootMixin, UUIDModel):
     holds a ``ProposedMetric`` on the rows whose measure leads a proposal in the latest run, and is null
     on every other row.
 
-    The text fields hold a placeholder in place of each secret of the team's queries. Nothing stores the secret, and
-    nothing puts it back. Every other value of the queries stays as it is.
+    The text fields hold a marker in place of each credential in a known format. Every other value of the team's
+    queries stays as it is.
     """
 
     # The unique constraint leads with the team, so it serves every read by team without its own index.
@@ -42,12 +42,6 @@ class MetricSuggestion(TeamScopedRootMixin, UUIDModel):
         db_default="",
         help_text="An example query of the measure from the latest run that proposed it, cut to the stored length. "
         "A read of the list checks it against the reader's table access.",
-    )
-    edit_before_save = models.BooleanField(
-        default=False,
-        db_default=False,
-        help_text="The proposal of this row holds a placeholder for a secret, so a person must edit it before they "
-        "save the metric. False on a row without a proposal.",
     )
     # Nullable, because the migration risk check reads a column with only a database default as a table rewrite. The
     # database default fills each existing row, and each write of a run sets the time.

@@ -12,15 +12,6 @@ class Migration(migrations.Migration):
     operations = [
         migrations.AddField(
             model_name="metricsuggestion",
-            name="edit_before_save",
-            field=models.BooleanField(
-                db_default=False,
-                default=False,
-                help_text="The proposal of this row holds a placeholder for a secret, so a person must edit it before they save the metric. False on a row without a proposal.",
-            ),
-        ),
-        migrations.AddField(
-            model_name="metricsuggestion",
             name="renewed_at",
             field=models.DateTimeField(
                 db_default=django.db.models.functions.datetime.Now(),

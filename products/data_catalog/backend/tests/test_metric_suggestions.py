@@ -30,7 +30,6 @@ from products.data_catalog.backend.logic import metric_suggestions, usage_uncove
 from products.data_catalog.backend.logic.agent_query_log import AgentRun
 from products.data_catalog.backend.logic.measure_fingerprint import extract_measures
 from products.data_catalog.backend.logic.metric_suggestions import (
-    DRAFT_CACHE_KEY,
     DraftsUnavailable,
     RunHolder,
     SuggestionRun,
@@ -50,16 +49,9 @@ _WEEKLY_RUN = RunHolder(step="weekly-run", attempt=1)
 REVENUE = "SELECT sum(properties.amount) FROM events WHERE event = 'purchase' AND properties.paid = true"
 ERRORS = "SELECT count() FROM events WHERE event = '$exception' AND properties.level = 'fatal'"
 DURATION = "SELECT avg(properties.duration) FROM events WHERE event = 'session_ended' AND properties.plan = 'pro'"
-CHECKOUT = (
-    "SELECT count() FROM events WHERE event = 'checkout' AND person.properties.email = 'ann@example.com' "
-    "AND properties.$ip = '192.0.2.1'"
-)
-WEBHOOK = "SELECT count() FROM events WHERE event = 'webhook_sent' AND properties.api_key = 'key-7f3e'"
-NOTE = "SELECT count() FROM events WHERE event = 'noted' AND properties.note = 'hunter22'"
-SIGN_IN = "SELECT count() FROM events WHERE event = 'signed_in' AND properties.password = 'hunter22'"
-REFUND = (
-    "SELECT sum(properties.amount) FROM events WHERE event = 'refund' AND person.properties.email = 'ann@example.com'"
-)
+# Not a real key. The personal API key prefix and enough letters and digits make the format.
+API_KEY = "phx_FakeKeyForTests0123456789"
+WEBHOOK = f"SELECT count() FROM events WHERE event = 'webhook_sent' AND properties.header = '{API_KEY}'"
 END = datetime(2026, 10, 20, tzinfo=UTC)
 WINDOW = UsageWindow(start=END - timedelta(days=28), end=END)
 
@@ -67,30 +59,11 @@ _DRAFTS: dict[str, dict[str, Any]] = {
     "purchase": {"keep": True, "name": "paidRevenue", "definition": REVENUE, "merge_key": "paid revenue"},
     "$exception": {"keep": False},
     "session_ended": {"keep": True, "name": "proSessionLength", "definition": DURATION, "merge_key": "pro length"},
-    "checkout": {
-        "keep": True,
-        "name": "customerCheckouts",
-        "description": "Checkouts by ann@example.com",
-        "definition": CHECKOUT,
-        "merge_key": "checkouts",
-    },
-    # The query names a secret field, so its event name is masked too, and the field name finds its prompt.
-    "properties.api_key": {
+    "webhook_sent": {
         "keep": True,
         "name": "webhooksSent",
-        "definition": "SELECT count() FROM events WHERE event = '__masked_secret_2__' "
-        "AND properties.api_key = '__masked_secret_1__'",
+        "definition": "SELECT count() FROM events WHERE event = 'webhook_sent'",
         "merge_key": "webhooks",
-    },
-    "properties.note": {"keep": True, "name": "notesTaken", "definition": NOTE, "merge_key": "notes"},
-    "properties.password": {"keep": False},
-    # The model makes up a placeholder that no prompt held.
-    "refund": {
-        "keep": True,
-        "name": "customerRefunds",
-        "definition": "SELECT sum(properties.amount) FROM events WHERE event = 'refund' "
-        "AND properties.api_key = '__masked_secret_7__'",
-        "merge_key": "refunds",
     },
 }
 
@@ -221,9 +194,9 @@ class TestSuggestMetricsForTeam(BaseTest):
         ]
         assert lists[0][0].proposal.agents == AgentSource(people=1, sessions=1, runs=3)
         assert sorted(MetricSuggestion.objects.for_team(self.team.id).values_list("name", "noise", "draft_model")) == [
-            ("", True, DRAFT_CACHE_KEY),
-            ("paidRevenue", False, DRAFT_CACHE_KEY),
-            ("proSessionLength", False, DRAFT_CACHE_KEY),
+            ("", True, DRAFT_MODEL),
+            ("paidRevenue", False, DRAFT_MODEL),
+            ("proSessionLength", False, DRAFT_MODEL),
         ]
 
     def test_an_organization_without_ai_consent_gets_no_queries_or_drafts(self) -> None:
@@ -266,7 +239,7 @@ class TestSuggestMetricsForTeam(BaseTest):
         self._run(_Drafter(), shapes)
         stored = suggested_metrics(self.team.id)
 
-        with patch.object(metric_suggestions, "DRAFT_CACHE_KEY", "an-invented-newer-model"):
+        with patch.object(metric_suggestions, "DRAFT_MODEL", "an-invented-newer-model"):
             with self.assertRaises(DraftsUnavailable):
                 self._run(_Drafter(failing=frozenset({"purchase", "$exception"})), shapes)
             kept = suggested_metrics(self.team.id)
@@ -343,64 +316,27 @@ class TestSuggestMetricsForTeam(BaseTest):
 
         assert (first.skipped, manual.skipped) == (False, True)
 
-    def test_the_model_and_the_store_get_no_secret_and_every_other_value_as_it_is(self) -> None:
+    def test_a_known_credential_reaches_neither_the_prompt_nor_the_stored_row(self) -> None:
         drafter = _Drafter()
 
-        self._run(drafter, [self._shape(1, CHECKOUT), self._shape(2, WEBHOOK)])
+        self._run(drafter, [self._shape(1, WEBHOOK)])
 
-        rows = list(
-            MetricSuggestion.objects.for_team(self.team.id).values(
-                "name", "description", "definition", "merge_key", "proposal", "sample_sql"
-            )
-        )
-        [checkouts] = [row for row in rows if row["name"] == "customerCheckouts"]
-        [checkout_prompt] = [prompt for prompt in drafter.prompts if "checkout" in prompt]
-        assert [prompt for prompt in drafter.prompts if "key-7f3e" in prompt] == []
-        assert "key-7f3e" not in json.dumps(rows)
-        assert [
-            value
-            for value in ("ann@example.com", "192.0.2.1")
-            for text in (checkout_prompt, checkouts["sample_sql"], checkouts["definition"])
-            if value not in text
-        ] == []
-        assert len(drafter.prompts) == 2
+        [row] = MetricSuggestion.objects.for_team(self.team.id).values()
+        [prompt] = drafter.prompts
+        assert (API_KEY in prompt, API_KEY in json.dumps(row, default=str)) == (False, False)
+        assert "properties.header = '[redacted]'" in prompt
+        assert "'[redacted]'" in row["sample_sql"]
 
-    def test_a_later_run_drafts_again_a_measure_whose_stored_draft_holds_a_placeholder(self) -> None:
-        # Each run numbers its placeholders afresh, so a stored placeholder can stand for another secret in this run.
-        self._run(_Drafter(), [self._shape(2, WEBHOOK)])
-        later = _Drafter()
+    def test_a_draft_that_holds_the_marker_of_a_credential_is_stored_as_noise(self) -> None:
+        reply = {**_DRAFTS["webhook_sent"], "definition": WEBHOOK.replace(API_KEY, "[redacted]")}
 
-        self._run(later, [self._shape(2, WEBHOOK)])
+        with patch.dict(_DRAFTS, {"webhook_sent": reply}):
+            self._run(_Drafter(), [self._shape(1, WEBHOOK), self._shape(3, DURATION)])
 
-        assert len([prompt for prompt in later.prompts if "properties.api_key" in prompt]) == 1
-
-    def test_a_later_run_drafts_again_a_stored_draft_that_holds_a_secret_it_now_knows(self) -> None:
-        self._run(_Drafter(), [self._shape(4, NOTE)])
-        later = _Drafter()
-
-        self._run(later, [self._shape(4, NOTE), self._shape(5, SIGN_IN)])
-
-        assert len([prompt for prompt in later.prompts if "properties.note" in prompt]) == 1
-
-    def test_a_query_whose_table_name_has_a_secret_shape_gets_no_draft(self) -> None:
-        # The read checks the stored query's tables, so a masked table name would hide the table it reads.
-        drafter = _Drafter()
-
-        self._run(
-            drafter,
-            [self._shape(1, "SELECT count() FROM phx_FakeKeyForTests0123456789 WHERE event = 'purchase'")],
-        )
-
-        assert drafter.prompts == []
-
-    def test_a_draft_with_a_placeholder_that_no_prompt_held_counts_as_a_failed_draft(self) -> None:
-        drafter = _Drafter()
-
-        result = self._run(drafter, [self._shape(1, REFUND), self._shape(3, DURATION)])
-
-        assert (result.draft_failures, len([prompt for prompt in drafter.prompts if "refund" in prompt])) == (1, 2)
-        assert list(MetricSuggestion.objects.for_team(self.team.id).values_list("name", flat=True)) == [
-            "proSessionLength"
+        assert [item.proposal.name for item in suggested_metrics(self.team.id)] == ["proSessionLength"]
+        assert sorted(MetricSuggestion.objects.for_team(self.team.id).values_list("name", "noise")) == [
+            ("", True),
+            ("proSessionLength", False),
         ]
 
     def test_the_cleanup_deletes_each_row_no_run_renewed_also_for_a_team_without_runs(self) -> None:
@@ -429,13 +365,11 @@ _UI_FLAG = f"{_SUGGESTIONS}.posthoganalytics.feature_enabled"
 _COMPUTE_FLAGS = "products.data_catalog.backend.logic.proposed_metrics_gate.posthoganalytics.evaluate_flags"
 
 
-def _proposal(
-    name: str, charts: list[ChartSource] | None = None, definition: str = "select count() from events"
-) -> ProposedMetric:
+def _proposal(name: str, charts: list[ChartSource] | None = None) -> ProposedMetric:
     return ProposedMetric(
         name=name,
         description="d",
-        definition=definition,
+        definition="select count() from events",
         measures=1,
         people=2,
         built=1,
@@ -546,23 +480,6 @@ class TestMetricSuggestionAPI(APIBaseTest):
             item["proposal"]["name"]: [chart["insight_short_id"] for chart in item["proposal"]["charts"]]
             for item in response.json()["results"]
         } == expected
-
-    def test_the_list_returns_the_stored_text_and_marks_a_proposal_that_holds_a_secret(self) -> None:
-        self._store(
-            _proposal("customerCheckouts", definition="select count() from events where distinct_id = 'user-one'"),
-            _proposal("webhooksSent", definition="select count() from events where api_key = '__masked_secret_1__'"),
-        )
-
-        with patch(_UI_FLAG, return_value=True):
-            response = self.client.get(self.url)
-
-        assert {
-            item["proposal"]["name"]: (item["proposal"]["definition"], item["edit_before_save"])
-            for item in response.json()["results"]
-        } == {
-            "customerCheckouts": ("select count() from events where distinct_id = 'user-one'", False),
-            "webhooksSent": ("select count() from events where api_key = '__masked_secret_1__'", True),
-        }
 
     @parameterized.expand(
         [

@@ -7,7 +7,7 @@ class Migration(migrations.Migration):
     atomic = False
 
     dependencies = [
-        ("data_catalog", "0017_metricsuggestion_edit_before_save_renewed_at"),
+        ("data_catalog", "0017_metricsuggestion_renewed_at"),
     ]
 
     operations = [

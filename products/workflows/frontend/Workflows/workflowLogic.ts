@@ -734,10 +734,6 @@ export interface workflowLogicActions {
                       | {
                             config:
                                 | {
-                                      experiment_id: number
-                                      holdout?: boolean | undefined
-                                  }
-                                | {
                                       arms: [
                                           {
                                               key: 'control'
@@ -751,6 +747,16 @@ export interface workflowLogicActions {
                                       ]
                                       goal?: any
                                       metric: 'clicks' | 'conversion'
+                                  }
+                                | {
+                                      arms?:
+                                          | {
+                                                holdout?: boolean | undefined
+                                                weight: number
+                                            }[]
+                                          | undefined
+                                      experiment_id: number
+                                      holdout?: boolean | undefined
                                   }
                             created_at?: number | undefined
                             description: string
@@ -1742,10 +1748,6 @@ export interface workflowLogicActions {
                       | {
                             config:
                                 | {
-                                      experiment_id: number
-                                      holdout?: boolean | undefined
-                                  }
-                                | {
                                       arms: [
                                           {
                                               key: 'control'
@@ -1759,6 +1761,16 @@ export interface workflowLogicActions {
                                       ]
                                       goal?: any
                                       metric: 'clicks' | 'conversion'
+                                  }
+                                | {
+                                      arms?:
+                                          | {
+                                                holdout?: boolean | undefined
+                                                weight: number
+                                            }[]
+                                          | undefined
+                                      experiment_id: number
+                                      holdout?: boolean | undefined
                                   }
                             created_at?: number | undefined
                             description: string
@@ -2792,10 +2804,6 @@ export interface workflowLogicActions {
                   type: 'schedule'
               }
             | {
-                  experiment_id: number
-                  holdout?: boolean | undefined
-              }
-            | {
                   filters: {
                       all_roles_unassigned?: boolean | undefined
                       assigned_to_user_ids?: number[] | undefined
@@ -2879,6 +2887,16 @@ export interface workflowLogicActions {
                         }
                       | undefined
                   max_delay_duration?: string | undefined
+              }
+            | {
+                  arms?:
+                      | {
+                            holdout?: boolean | undefined
+                            weight: number
+                        }[]
+                      | undefined
+                  experiment_id: number
+                  holdout?: boolean | undefined
               }
             | {
                   inputs: {
@@ -3267,10 +3285,6 @@ export interface workflowLogicActions {
                   type: 'schedule'
               }
             | {
-                  experiment_id: number
-                  holdout?: boolean | undefined
-              }
-            | {
                   filters: {
                       all_roles_unassigned?: boolean | undefined
                       assigned_to_user_ids?: number[] | undefined
@@ -3354,6 +3368,16 @@ export interface workflowLogicActions {
                         }
                       | undefined
                   max_delay_duration?: string | undefined
+              }
+            | {
+                  arms?:
+                      | {
+                            holdout?: boolean | undefined
+                            weight: number
+                        }[]
+                      | undefined
+                  experiment_id: number
+                  holdout?: boolean | undefined
               }
             | {
                   inputs: {

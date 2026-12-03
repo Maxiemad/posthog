@@ -878,10 +878,6 @@ export interface hogFlowEditorLogicActions {
                       | {
                             config:
                                 | {
-                                      experiment_id: number
-                                      holdout?: boolean | undefined
-                                  }
-                                | {
                                       arms: [
                                           {
                                               key: 'control'
@@ -895,6 +891,16 @@ export interface hogFlowEditorLogicActions {
                                       ]
                                       goal?: any
                                       metric: 'clicks' | 'conversion'
+                                  }
+                                | {
+                                      arms?:
+                                          | {
+                                                holdout?: boolean | undefined
+                                                weight: number
+                                            }[]
+                                          | undefined
+                                      experiment_id: number
+                                      holdout?: boolean | undefined
                                   }
                             created_at?: number | undefined
                             description: string
@@ -1886,10 +1892,6 @@ export interface hogFlowEditorLogicActions {
                       | {
                             config:
                                 | {
-                                      experiment_id: number
-                                      holdout?: boolean | undefined
-                                  }
-                                | {
                                       arms: [
                                           {
                                               key: 'control'
@@ -1903,6 +1905,16 @@ export interface hogFlowEditorLogicActions {
                                       ]
                                       goal?: any
                                       metric: 'clicks' | 'conversion'
+                                  }
+                                | {
+                                      arms?:
+                                          | {
+                                                holdout?: boolean | undefined
+                                                weight: number
+                                            }[]
+                                          | undefined
+                                      experiment_id: number
+                                      holdout?: boolean | undefined
                                   }
                             created_at?: number | undefined
                             description: string

@@ -65,9 +65,17 @@ class ABTestConfigSerializer(serializers.Serializer):
         return arms
 
 
+class _TestedArmSerializer(serializers.Serializer):
+    weight = serializers.IntegerField(min_value=1, max_value=99, help_text="Share of new people when published.")
+    holdout = serializers.BooleanField(required=False, help_text="Only on the challenger: an arm that sends nothing.")
+
+
 class _PublishedABTestConfigSerializer(serializers.Serializer):
     experiment_id = serializers.IntegerField(min_value=1, help_text="The experiment that holds the published test.")
     holdout = serializers.BooleanField(required=False, help_text="Set by publishing when the challenger sends nothing.")
+    arms = _TestedArmSerializer(
+        many=True, required=False, help_text="The split as published. A ship changes the experiment, not this."
+    )
 
 
 def _draft_from_experiment(team_id: int | None, experiment_id: int) -> dict[str, Any]:
@@ -429,5 +437,9 @@ def launch_ab_tests(
                 start_date=timezone.now(),
             ),
         )
-        step["config"] = {"experiment_id": experiment.id, **({"holdout": True} if challenger.get("holdout") else {})}
+        step["config"] = {
+            "experiment_id": experiment.id,
+            **({"holdout": True} if challenger.get("holdout") else {}),
+            "arms": [{name: value for name, value in arm.items() if name != "key"} for arm in config["arms"]],
+        }
     return actions

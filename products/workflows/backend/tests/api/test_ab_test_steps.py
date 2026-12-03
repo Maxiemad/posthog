@@ -230,7 +230,7 @@ class TestABTestSteps(APIBaseTest):
         config = HogFlow.objects.get(id=flow_id).actions[1]["config"]
         experiment = Experiment.objects.get(id=config["experiment_id"], team=self.team)
         variants = experiment.feature_flag.filters["multivariate"]["variants"]
-        assert config == {"experiment_id": experiment.id}
+        assert config == {"experiment_id": experiment.id, "arms": [{"weight": 50}, {"weight": 50}]}
         assert experiment.feature_flag.key == f"workflow-ab-{flow_id}-{STEP_ID}" and len(experiment.name) == 400
         assert experiment.start_date is not None and experiment.feature_flag.active
         assert [(v["key"], v["rollout_percentage"]) for v in variants] == [("control", 50), ("test", 50)]

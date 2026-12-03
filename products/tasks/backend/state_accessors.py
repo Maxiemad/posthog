@@ -72,17 +72,9 @@ class TaskOptions:
         task: "Task", run_state: Mapping[str, Any] | None, *, settings: Collection[str] = tuple(INHERITED_SETTINGS)
     ) -> dict[str, Any]:
         state = dict(run_state or {})
-        if "options" in task.get_deferred_fields():
-            return state
-        recorded = task.options or {}
-        from_run = TaskOptions.settings_of(state)
-        if any(recorded.get(option) != from_run[option] for option in settings):
-            observe_state_shadow_mismatch(key="options", model="task")
-        for option in settings:
-            if option not in recorded:
-                continue
-            if recorded[option] is None:
-                state.pop(INHERITED_SETTINGS[option], None)
-            else:
-                state[INHERITED_SETTINGS[option]] = recorded[option]
+        if "options" not in task.get_deferred_fields():
+            recorded = task.options or {}
+            from_run = TaskOptions.settings_of(state)
+            if any(recorded.get(option) != from_run[option] for option in settings):
+                observe_state_shadow_mismatch(key="options", model="task")
         return state

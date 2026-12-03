@@ -1346,7 +1346,11 @@ class Task(Taggable, DeletedMetaFields, models.Model):
 
             resume_from_run_id = (extra_state or {}).get("resume_from_run_id")
             if resume_from_run_id is not None:
-                resume_source = TaskRun.objects.filter(id=resume_from_run_id, task_id=task.id).only("state").first()
+                resume_source = (
+                    TaskRun.objects.filter(id=resume_from_run_id, task_id=task.id)
+                    .only("state", "stored_ownership_version")
+                    .first()
+                )
                 if resume_source is None or not resume_source.matches_task_ownership(task):
                     raise TaskOwnershipChangedError("The resume source belongs to a previous task owner")
                 if "analytics_query_context" in (resume_source.state or {}):
@@ -4134,6 +4138,15 @@ class TaskRun(models.Model):
     @property
     def ownership_version(self) -> str | None:
         return OwnershipVersion.of(self)
+
+    @classmethod
+    def ownership_version_of(cls, run_id: str | uuid.UUID | None, state: dict[str, Any] | None) -> str | None:
+        stored = (
+            cls.objects.filter(id=run_id).values_list("stored_ownership_version", flat=True).first()
+            if run_id is not None
+            else None
+        )
+        return stored or OwnershipVersion.read(state)
 
     def matches_task_ownership(self, task: Task | None = None) -> bool:
         current_task = task or self.task
